@@ -230,6 +230,8 @@ export function extractTrips(
   const seen = new Set<string>();
 
   const emit = (legs: RawLeg[]): void => {
+    // "Get off, wait for the next bus on the same route" is never an itinerary.
+    if (legs.some((leg, i) => i > 0 && leg.routeCode === legs[i - 1].routeCode)) return;
     const trip = buildTripOption(legs, originPin, destPin, idx, linesMap);
     if (!trip) return;
     if (seen.has(trip.id)) return;

@@ -5,11 +5,9 @@
  * When a newer version exists, downloads the APK in-app, verifies it, and
  * hands it to the Android package installer.
  *
- * Threat model note: the release APK is signed with the public AOSP debug
- * key, so Android's "same signing certificate" rule proves nothing about who
- * produced the file. HTTPS to github.com is the only real guarantee we get,
- * which is why the asset URL is allowlisted and the payload is checked
- * against a published digest whenever one exists.
+ * What stops a forged update: Android only installs over this app an APK signed
+ * with the same key, and CI refuses to publish with the public debug one. The URL allowlist and the published digest catch a
+ * bad file before the user is shown an installer that would only fail.
  */
 
 import { Alert, Linking, Platform } from 'react-native';
@@ -471,6 +469,8 @@ function promptUpdate(remoteVersion: string, currentVersion: string): Promise<Up
 /** In-flight APK download, so it can be cancelled from the UI. */
 let _activeDownload: ReturnType<typeof LegacyFileSystem.createDownloadResumable> | null = null;
 let _downloadCancelled = false;
+/** From the user's "Install" until the installer has the file. */
+let _installing = false;
 
 /**
  * Abort an in-progress APK download and delete the partial file.
@@ -501,6 +501,11 @@ export async function checkForUpdate(
 
   const currentVersion = getCurrentVersion();
   if (!currentVersion) return 'unsupported';
+
+  /* The one being downloaded lives in the cache the sweep below empties, so a
+     second check used to delete it and end the first in "Update Blocked: the
+     downloaded file is missing". */
+  if (_installing) return 'update-available';
 
   // Left over from the previous update, whether it installed or not. Awaited
   // so it can never race the download this run may be about to start.
@@ -579,8 +584,15 @@ export async function checkForUpdate(
     }
     if (choice !== 'install') return 'update-available';
 
-    const expectedSha256 = await findExpectedSha256(release, apk.name);
-    await downloadAndInstall(apk.browser_download_url, filename, apk.size, expectedSha256, onProgress);
+    // Two checks can both be waiting on their dialog.
+    if (_installing) return 'update-available';
+    _installing = true;
+    try {
+      const expectedSha256 = await findExpectedSha256(release, apk.name);
+      await downloadAndInstall(apk.browser_download_url, filename, apk.size, expectedSha256, onProgress);
+    } finally {
+      _installing = false;
+    }
     // `downloadAndInstall` reports its own failures through Alert and never
     // throws, so there is nothing left here for the caller to announce.
     return 'update-available';

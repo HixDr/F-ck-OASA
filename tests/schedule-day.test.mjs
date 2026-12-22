@@ -77,19 +77,26 @@ test('favorites are re-fetched when their copy is from another day', () => {
 /* ── The readers ────────────────────────────────────────────── */
 
 test('the timetable query is keyed by service day', () => {
-  assert.match(HOOKS, /queryKey:\s*\['schedule',\s*lineCode,\s*athensServiceDay\(\)\]/);
+  assert.match(HOOKS, /queryKey:\s*\['schedule',\s*lineCode,\s*serviceDay\]/);
+  // Both callers pass a real service day: today's here, the card's clock below.
+  assert.match(HOOKS, /scheduleQuery\(lineCode \?\? '',\s*athensServiceDay\(\)\)/);
 });
 
 test('the stop card reloads timetables when the day rolls over', () => {
-  assert.match(CARD, /\}, \[linesKey, serviceDay\]\);/);
+  assert.match(CARD, /const serviceDay = athensServiceDay\(nowMs\);/);
+  assert.match(CARD, /useSchedules\(lineCodes,\s*serviceDay\)/);
 });
 
 test('any-day copies are only an offline fallback', () => {
-  // In the hook and the card, the any-day read sits inside a catch.
-  for (const [name, src] of [['hooks', HOOKS], ['card', CARD]]) {
-    const uses = [...src.matchAll(/getCachedScheduleAnyDay\(/g)].length;
-    const inCatch = [...src.matchAll(/catch[^{]*\{[^}]*getCachedScheduleAnyDay\(/g)].length;
-    assert.ok(uses > 0, `${name} has no offline fallback`);
-    assert.equal(inCatch, uses, `${name} reads another day's timetable outside a network failure`);
-  }
+  // In the shared query, the any-day read sits inside a catch.
+  const uses = [...HOOKS.matchAll(/getCachedScheduleAnyDay\(/g)].length;
+  const inCatch = [...HOOKS.matchAll(/catch[^{]*\{[^}]*getCachedScheduleAnyDay\(/g)].length;
+  assert.ok(uses > 0, 'no offline fallback');
+  assert.equal(inCatch, uses, "another day's timetable is read outside a network failure");
+  // The card has no reader of its own any more.
+  assert.doesNotMatch(CARD, /getCachedSchedule|getDailySchedule/);
+});
+
+test('another day\'s copy is never treated as fresh', () => {
+  assert.match(HOOKS, /staleTime:\s*\(\)\s*=>\s*\(isScheduleFromToday\(lineCode\)/);
 });

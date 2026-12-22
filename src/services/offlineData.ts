@@ -6,6 +6,8 @@
  */
 
 import {
+  ApiError,
+  ApiTimeoutError,
   getLines,
   getAllStopsBulk,
   getDailySchedule,
@@ -23,7 +25,6 @@ import {
   setCachedRoutesForStopBulk,
   setAllCachedStops,
   setOfflineDataFlag,
-  isOfflineDataDownloaded,
   clearOfflineData,
   getFavoriteStops,
 } from './storage';
@@ -78,6 +79,47 @@ async function mapLimit<T>(items: T[], limit: number, worker: (item: T) => Promi
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runner));
 }
 
+/** How often a request that never reached OASA is tried again. */
+const RETRY_PASSES = 2;
+
+/** The request failed on the way, as opposed to an answer with nothing in it. */
+function isTransient(err: unknown): boolean {
+  if (err instanceof ApiTimeoutError) return true;
+  return err instanceof ApiError && err.status != null && (err.status >= 500 || err.status === 429);
+}
+
+/**
+ * Run `worker` over every item in batches, and again over those that failed on
+ * the way. Throws when some still do.
+ *
+ * All or nothing, because the caller replaces a whole file with the result. A
+ * signal lost halfway used to end in "All offline data saved!" over a bundle that
+ * had just been cut to 16 of 40 lines and no timetables.
+ */
+async function everyItem<T>(
+  items: T[], batch: number, ctx: Ctx, worker: (item: T) => Promise<void>, onBatch: () => void,
+): Promise<void> {
+  let todo = items;
+  for (let pass = 0; pass <= RETRY_PASSES && todo.length > 0; pass++) {
+    const failed: T[] = [];
+    for (let i = 0; i < todo.length; i += batch) {
+      ctx.stop();
+      if (i > 0 || pass > 0) await delay(BATCH_DELAY);
+      await Promise.all(todo.slice(i, i + batch).map(async (item) => {
+        try {
+          await worker(item);
+        } catch (err) {
+          if (isTransient(err)) failed.push(item);
+        }
+      }));
+      onBatch();
+    }
+    todo = failed;
+  }
+  ctx.stop();
+  if (todo.length > 0) throw new Error('the connection dropped. Try again with a better signal');
+}
+
 /* ── Phases ──────────────────────────────────────────────────── */
 
 /** Phase 2. Returns the stop count and lets the ~2 MB array go out of scope —
@@ -105,51 +147,30 @@ async function downloadRoutesAndStops(lines: OasaLine[], ctx: Ctx): Promise<Map<
   const allStops: Record<string, OasaStop[]> = {};
   const stopRoutes = new Map<string, OasaRoute[]>();
   let done = 0;
-  let lineFails = 0;
-  let stopFails = 0;
 
-  for (let i = 0; i < total; i += LINE_BATCH) {
-    ctx.stop();
-    await Promise.all(
-      lines.slice(i, i + LINE_BATCH).map(async (line) => {
-        try {
-          const routes = await getRoutes(line.LineCode, { signal: ctx.signal });
-          if (routes.length > 0) {
-            allRoutes[line.LineCode] = routes;
-            await mapLimit(routes, ROUTE_CONCURRENCY, async (route) => {
-              try {
-                const routeStops = await getStops(route.RouteCode, { signal: ctx.signal });
-                if (routeStops.length === 0) return;
-                allStops[route.RouteCode] = routeStops;
-                for (const s of routeStops) {
-                  const seen = stopRoutes.get(s.StopCode);
-                  if (!seen) stopRoutes.set(s.StopCode, [route]);
-                  else if (!seen.some((r) => r.RouteCode === route.RouteCode)) seen.push(route);
-                }
-              } catch {
-                // Silently swallowed before, which is why the UI could report
-                // "0 failed" over a download that fetched almost no stops.
-                stopFails++;
-              }
-            });
-          }
-          done++;
-        } catch {
-          lineFails++;
+  await everyItem(lines, LINE_BATCH, ctx, async (line) => {
+    const routes = allRoutes[line.LineCode]
+      ?? await getRoutes(line.LineCode, { signal: ctx.signal });
+    if (routes.length > 0) {
+      allRoutes[line.LineCode] = routes;
+      // On a second pass only the stop lists that are still missing.
+      const missing = routes.filter((r) => !allStops[r.RouteCode]);
+      await mapLimit(missing, ROUTE_CONCURRENCY, async (route) => {
+        const routeStops = await getStops(route.RouteCode, { signal: ctx.signal });
+        if (routeStops.length === 0) return;
+        allStops[route.RouteCode] = routeStops;
+        for (const s of routeStops) {
+          const seen = stopRoutes.get(s.StopCode);
+          if (!seen) stopRoutes.set(s.StopCode, [route]);
+          else if (!seen.some((r) => r.RouteCode === route.RouteCode)) seen.push(route);
         }
-      }),
-    );
-    // `done` counts lines that actually came back — the old counter added the
-    // batch length whether or not anything succeeded, so the bar reached 100%
-    // on a download that had failed outright.
-    let msg = `Routes: ${done}/${total}`;
-    if (lineFails > 0) msg += ` (${lineFails} failed)`;
-    if (stopFails > 0) msg += ` · ${stopFails} stop lists failed`;
-    ctx.report({ phase: 'routes', current: done, total, message: msg });
-    if (i + LINE_BATCH < total) await delay(BATCH_DELAY);
-  }
+      });
+    }
+    done++;
+  }, () => {
+    ctx.report({ phase: 'routes', current: done, total, message: `Routes: ${done}/${total}` });
+  });
 
-  ctx.stop();
   ctx.report({ phase: 'routes', current: done, total, message: 'Saving routes & stops…' });
   console.log(`[offline] Writing ${Object.keys(allRoutes).length} routes, ${Object.keys(allStops).length} route-stops…`);
   if (!setCachedRoutesBulk(allRoutes)) throw new Error('Could not write the routes cache to disk');
@@ -184,39 +205,18 @@ async function downloadSchedules(lines: OasaLine[], ctx: Ctx): Promise<void> {
   const total = lines.length;
   const schedules: Record<string, OasaDailySchedule> = {};
   let done = 0;
-  let failed = 0;
-  let empty = 0;
 
-  for (let i = 0; i < total; i += SCHEDULE_BATCH) {
-    ctx.stop();
-    await Promise.all(
-      lines.slice(i, i + SCHEDULE_BATCH).map(async (line) => {
-        try {
-          const schedule = await getDailySchedule(line.LineCode, { signal: ctx.signal });
-          // An object with two empty arrays is truthy, so caching it would
-          // shadow a good copy forever. Not worth a slot.
-          if (isUsableSchedule(schedule)) {
-            schedules[line.LineCode] = schedule;
-            done++;
-          } else {
-            empty++;
-          }
-        } catch {
-          failed++;
-        }
-      }),
-    );
-    ctx.report({
-      phase: 'schedules',
-      current: done,
-      total,
-      message: `Schedules: ${done}/${total}${failed > 0 ? ` (${failed} failed)` : ''}`,
-    });
-    if (i + SCHEDULE_BATCH < total) await delay(BATCH_DELAY);
-  }
+  await everyItem(lines, SCHEDULE_BATCH, ctx, async (line) => {
+    const schedule = await getDailySchedule(line.LineCode, { signal: ctx.signal });
+    done++;
+    // An object with two empty arrays is truthy, so caching it would shadow a
+    // good copy forever. Not worth a slot: the line does not run today.
+    if (isUsableSchedule(schedule)) schedules[line.LineCode] = schedule;
+  }, () => {
+    ctx.report({ phase: 'schedules', current: done, total, message: `Schedules: ${done}/${total}` });
+  });
 
-  ctx.stop();
-  console.log(`[offline] Writing ${done} schedules (${failed} failed, ${empty} empty)…`);
+  console.log(`[offline] Writing ${Object.keys(schedules).length} schedules…`);
   if (!setCachedSchedulesBulk(schedules)) throw new Error('Could not write the schedules cache to disk');
 }
 
@@ -239,10 +239,11 @@ export async function downloadAllOfflineData(
     stop: () => { if (signal?.aborted) throw new DownloadCancelled(); },
   };
 
-  // A re-download rewrites the consolidated files in place. Drop the flag up
-  // front so a crash halfway through can't leave it claiming a complete bundle
-  // over half-replaced files; it goes back on only once everything has landed.
-  if (isOfflineDataDownloaded()) await setOfflineDataFlag(false).catch(() => {});
+  /* The flag stays as it was until the end. Each file is replaced whole and
+     atomically, and only once all of its data is in hand, so a bundle that was
+     complete stays complete whenever this stops. Clearing it up front locked the
+     planner for the length of every update — and for good after one that failed,
+     with every file still intact. */
 
   try {
     ctx.stop();
@@ -282,9 +283,6 @@ export async function downloadAllOfflineData(
       return false;
     }
     console.error('[offline] Download failed:', err);
-    // Whatever landed stays as ordinary best-effort cache and the flag stays
-    // clear, so the runtime writers keep filling gaps and a retry is possible.
-    await setOfflineDataFlag(false).catch(() => {});
     ctx.report({
       phase: 'error',
       current: 0,

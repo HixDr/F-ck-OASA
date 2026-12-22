@@ -21,6 +21,7 @@ import Constants, { ExecutionEnvironment } from 'expo-constants';
 import * as Notifications from 'expo-notifications';
 import BackgroundService from 'react-native-background-actions';
 import { getStopArrivals } from './api';
+import { isAppActive } from './appState';
 import type { OasaArrival } from '../types';
 
 /* ── Notification setup (expo-notifications for alert popup) ──── */
@@ -45,6 +46,10 @@ const MAX_WATCH_MS = 90 * 60_000;
 /** Poll cadence, chosen from how close the soonest bus is to the threshold.
  *  A flat 15 s meant an alert could land 15 s late, and a bus that crossed the
  *  threshold and then dropped out of the feed between polls was missed. */
+/** A tracked bus that no stop has listed for this long has passed or ended its
+ *  trip. The feed drops buses for a poll or two, so not at once. */
+const LOST_AFTER_MS = 120_000;
+
 const POLL_FAR_MS = 30_000;
 const POLL_NEAR_MS = 15_000;
 const POLL_IMMINENT_MS = 5_000;
@@ -86,6 +91,9 @@ export interface AlertConfig {
   routeCodes: string[];
   /** Accent color for the notification (defaults to primary). */
   color?: string;
+  /** Watch this one bus instead of whichever comes first. The rest is what it
+   *  takes to open the map on it again. */
+  track?: { vehicle: string; lineCode: string; lineDescr: string; routeCode: string };
 }
 
 export type AlertStartResult =
@@ -108,7 +116,6 @@ export type AlertStartResult =
 /* ── State ────────────────────────────────────────────────────── */
 
 let _alertConfig: AlertConfig | null = null;
-let _onAlertFired: (() => void) | null = null;
 let _hasNotifPermission = false;
 let _silentSound: Audio.Sound | null = null;
 let _alertSound: Audio.Sound | null = null;
@@ -140,11 +147,6 @@ export function subscribeAlertConfig(cb: (config: AlertConfig | null) => void): 
   return () => { _subscribers.delete(cb); };
 }
 
-/** The alert currently armed, if any. Check before arming a second one. */
-export function getAlertConfig(): AlertConfig | null {
-  return _alertConfig;
-}
-
 function notifyConfigChange(): void {
   _subscribers.forEach((cb) => {
     try { cb(_alertConfig); } catch { /* one bad consumer must not stop the rest */ }
@@ -163,7 +165,10 @@ async function startSilentLoop(): Promise<void> {
   if (_silentSound) return;
   const { sound } = await Audio.Sound.createAsync(
     require('../../assets/silence.mp3'),
-    { isLooping: true, volume: 0 },
+    /* Muted, not only silent. expo-av asks Android for audio focus for anything
+       unmuted, so at `volume: 0` an armed alert turned the user's music down for
+       as long as it ran. */
+    { isLooping: true, isMuted: true },
   );
   _silentSound = sound;
   await sound.playAsync();
@@ -276,8 +281,7 @@ interface ArrivalMatch {
  */
 function scanArrivals(
   arrivals: OasaArrival[],
-  routeCodes: string[],
-  thresholdMin: number,
+  { routeCodes, thresholdMin, track }: AlertConfig,
 ): { soonestMin: number | null; match: ArrivalMatch | null } {
   const routeSet = new Set(routeCodes);
   let soonestMin: number | null = null;
@@ -285,6 +289,7 @@ function scanArrivals(
 
   for (const a of arrivals) {
     if (!routeSet.has(a.route_code)) continue;
+    if (track && a.veh_code !== track.vehicle) continue;
     const min = Number(a.btime2);
     if (!Number.isFinite(min) || min < 0) continue;
     if (soonestMin === null || min < soonestMin) soonestMin = min;
@@ -313,9 +318,42 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+function watchNotice(config: AlertConfig, soonestMin: number | null) {
+  const now = soonestMin === null ? '' : soonestMin <= 0 ? 'Arriving now · ' : `${soonestMin} min away · `;
+  return {
+    taskTitle: `🔔 ${config.track ? 'Following' : 'Monitoring'} ${notifiedLine(config.lineId)}`,
+    taskDesc: `${now}alert at ${config.thresholdMin} min · ${config.stopName}`,
+  };
+}
+
+let _shownNotice = '';
+
+/** Keep the ongoing notification counting down, so the lock screen answers
+ *  "how long" without opening the app. */
+async function showProgress(config: AlertConfig, soonestMin: number | null): Promise<void> {
+  const notice = watchNotice(config, soonestMin);
+  if (notice.taskDesc === _shownNotice || !BackgroundService.isRunning()) return;
+  try {
+    await BackgroundService.updateNotification(notice);
+    _shownNotice = notice.taskDesc;
+  } catch (err) {
+    console.warn('[alert] could not update the service notification:', err);
+  }
+}
+
+/** The running watch, so that a new one can wait for it to finish. */
+let _task: Promise<void> = Promise.resolve();
+
+function pollingTask(): Promise<void> {
+  _task = watch();
+  return _task;
+}
+
 /** The task that runs inside the foreground service. Must never reject. */
-async function pollingTask(): Promise<void> {
+async function watch(): Promise<void> {
   const generation = _generation;
+  /** When the soonest bus was last listed, for the config it was listed for. */
+  let seen: { config: AlertConfig | null; at: number } = { config: null, at: 0 };
 
   try {
     // Satisfies foregroundServiceType=mediaPlayback. Both calls inside throw
@@ -346,18 +384,35 @@ async function pollingTask(): Promise<void> {
       try {
         _abort = new AbortController();
         const arrivals = await getStopArrivals(config.stopCode, { signal: _abort.signal });
-        const { soonestMin, match } = scanArrivals(arrivals, config.routeCodes, config.thresholdMin);
+        const { soonestMin, match } = scanArrivals(arrivals, config);
 
         if (match) {
           await fireAlert(config, match);
           return;
         }
+        if (config !== seen.config || soonestMin !== null) seen = { config, at: Date.now() };
+        else if (config.track && Date.now() - seen.at > LOST_AFTER_MS) {
+          await postNotification(
+            `Lost ${notifiedLine(config.lineId)}`,
+            `This bus is no longer listed at ${config.stopName}. It passed, or its trip ended.`,
+            config.color,
+          );
+          _clearConfig();
+          return;
+        }
+        await showProgress(config, soonestMin);
         delay = pollDelayMs(soonestMin, config.thresholdMin);
       } catch {
         // Transient network/API failure — keep watching, do not lose the alert.
       } finally {
         _abort = null;
       }
+
+      /* Disarmed while the request was out: leave now. This used to sleep out
+         the delay first, and the library stops whichever service is running when
+         a task returns — so a new alert armed in those 15 s was killed by the
+         old one, with its pill still on screen. */
+      if (!_watchActive || generation !== _generation) break;
 
       // Never sleep past the deadline; the expiry notice should be punctual.
       await sleep(Math.max(1_000, Math.min(delay, _watchDeadline - Date.now())));
@@ -384,23 +439,21 @@ async function fireAlert(config: AlertConfig, match: ArrivalMatch): Promise<void
     `${match.min} min away at ${config.stopName}`,
     config.color,
   );
-  // In-app alert — only visible if the app happens to be in the foreground.
-  try {
+  /* Only with the app in front. Android holds a dialog until the app is opened
+     again, and an hour later that is "5 min away" about a bus long gone. */
+  if (isAppActive()) {
     RNAlert.alert(`🚌 ${notifiedLine(config.lineId)} arriving!`, `${match.min} min away at ${config.stopName}`);
-  } catch { /* no window attached */ }
+  }
 
-  const cb = _onAlertFired;
   _clearConfig();
   // Let the 2.1 s arrival sound and the heads-up banner land before returning:
   // the task's return tears the service (and the media session) down.
   await sleep(2_500);
-  try { cb?.(); } catch (err) { console.warn('[alert] onFired callback threw:', err); }
 }
 
 /** Disarm without touching the service — the task's own return stops it. */
 function _clearConfig(): void {
   _alertConfig = null;
-  _onAlertFired = null;
   _watchActive = false;
   notifyConfigChange();
 }
@@ -414,10 +467,7 @@ function _clearConfig(): void {
  * without a `.catch`, so anything that escapes here becomes an unhandled
  * rejection.
  */
-export async function startAlertWatch(
-  config: AlertConfig,
-  onFired?: () => void,
-): Promise<AlertStartResult> {
+export async function startAlertWatch(config: AlertConfig): Promise<AlertStartResult> {
   if (Constants.executionEnvironment === ExecutionEnvironment.StoreClient) {
     // Expo Go has no custom foreground service. (The old guard tested
     // `!BackgroundService`, which is the module's default-exported instance
@@ -446,36 +496,34 @@ export async function startAlertWatch(
     // Already polling — swap the config and restart the clock. The loop reads
     // _alertConfig every iteration.
     _alertConfig = config;
-    _onAlertFired = onFired ?? null;
     _watchDeadline = Date.now() + MAX_WATCH_MS;
     notifyConfigChange();
     _wake?.(); // pick the new stop up now, not after the current delay
-    try {
-      await BackgroundService.updateNotification({
-        taskTitle: `🔔 Monitoring ${notifiedLine(config.lineId)}`,
-        taskDesc: `Alert when ≤${config.thresholdMin}min at ${config.stopName}`,
-      });
-    } catch (err) {
-      console.warn('[alert] could not update the service notification:', err);
-    }
+    await showProgress(config, null);
     return { ok: true, replaced };
   }
+
+  /* A watch that just fired or was cancelled may still be finishing, and the
+     service stops when it does. */
+  _generation++;
+  _abort?.abort();
+  _wake?.();
+  await _task;
 
   // The task can be dispatched before `start()` resolves, so the state it
   // reads has to be in place first — and rolled back if the start fails.
   const previousConfig = _alertConfig;
-  _generation++;
   _alertConfig = config;
-  _onAlertFired = onFired ?? null;
   _watchActive = true;
   _watchDeadline = Date.now() + MAX_WATCH_MS;
   notifyConfigChange();
 
+  const notice = watchNotice(config, null);
+  _shownNotice = notice.taskDesc;
   try {
     await BackgroundService.start(pollingTask, {
       taskName: 'ArrivalAlert',
-      taskTitle: `🔔 Monitoring ${notifiedLine(config.lineId)}`,
-      taskDesc: `Alert when ≤${config.thresholdMin}min at ${config.stopName}`,
+      ...notice,
       taskIcon: { name: 'notification_icon', type: 'drawable' },
       color: config.color ?? '#6366F1',
       linkingURI: 'fck-oasa://',
@@ -488,7 +536,6 @@ export async function startAlertWatch(
     console.warn('[alert] foreground service refused to start:', err);
     _watchActive = false;
     _alertConfig = previousConfig;
-    _onAlertFired = null;
     notifyConfigChange();
     const message = 'Android would not start the alert service. Open the app and try again.';
     RNAlert.alert('Alert unavailable', message);
@@ -502,7 +549,6 @@ export async function startAlertWatch(
 export async function stopAlertWatch(): Promise<void> {
   _generation++;
   _alertConfig = null;
-  _onAlertFired = null;
   _watchActive = false;
   notifyConfigChange();
 

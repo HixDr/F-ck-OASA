@@ -11,7 +11,7 @@
  * map screen every frame forever — even with every bus parked.
  */
 
-import { bearingBetween, lngScaleAt } from '../../utils/geo';
+import { bearingBetween, lngScaleAt, M_PER_DEG_LAT } from '../../utils/geo';
 
 /* ── Types ───────────────────────────────────────────────────── */
 
@@ -69,9 +69,6 @@ export function haversine(a: LatLng, b: LatLng): number {
 
 /* ── Precomputed route data ──────────────────────────────────── */
 
-/** Metres per degree of latitude. Constant enough over a city. */
-const M_PER_DEG_LAT = 111_320;
-
 export interface RouteIndex {
   /** Original polyline points. */
   points: LatLng[];
@@ -105,7 +102,7 @@ export function buildRouteIndex(points: LatLng[]): RouteIndex {
  * Project point P onto segment A→B, returning fraction t ∈ [0,1].
  * Works in local metres so the projection is not skewed by latitude.
  */
-function projectOnSegment(p: LatLng, a: LatLng, b: LatLng, lngScale: number): number {
+export function projectOnSegment(p: LatLng, a: LatLng, b: LatLng, lngScale: number): number {
   const dx = (b.lat - a.lat) * M_PER_DEG_LAT;
   const dy = (b.lng - a.lng) * M_PER_DEG_LAT * lngScale;
   const lenSq = dx * dx + dy * dy;

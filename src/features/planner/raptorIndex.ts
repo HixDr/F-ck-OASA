@@ -9,7 +9,7 @@
  */
 
 import { getCachedRoutesForStop, getCachedStops, onOfflineDataCleared } from '../../services/storage';
-import { haversineM, lngScaleAt } from '../../utils/geo';
+import { haversineM, lngScaleAt, M_PER_DEG_LAT } from '../../utils/geo';
 import type { OasaRoute, OasaStop } from '../../types';
 import type { RaptorIndex } from './types';
 import type { StopTable } from './stopTable';
@@ -21,8 +21,6 @@ import {
   MAX_TRANSFERS_PER_STOP,
 } from './constants';
 
-/** Metres per degree of latitude. */
-const M_PER_DEG_LAT = 111_320;
 /** Representative latitude for Attica, used to size the longitude grid. */
 const ATHENS_LAT = 37.98;
 

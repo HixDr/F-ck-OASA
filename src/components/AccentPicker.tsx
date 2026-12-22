@@ -77,6 +77,12 @@ export default function AccentPicker({ value, onCommit }: Props) {
     }
   }, [onCommit, value]);
 
+  /** The settings list took the touch over: the finger was scrolling, not picking. */
+  const cancel = useCallback(() => {
+    draftRef.current = null;
+    setDraft(null);
+  }, []);
+
   const nudge = useCallback((delta: number) => {
     const next = (hexToHue(value) + delta + 360) % 360;
     hapticSelection();
@@ -94,7 +100,7 @@ export default function AccentPicker({ value, onCommit }: Props) {
         onResponderGrant={track}
         onResponderMove={track}
         onResponderRelease={release}
-        onResponderTerminate={release}
+        onResponderTerminate={cancel}
         onLayout={() => {
           barRef.current?.measureInWindow((x, _y, w) => {
             barX.current = x;

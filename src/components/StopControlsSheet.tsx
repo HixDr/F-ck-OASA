@@ -53,6 +53,9 @@ export interface SheetLine {
   lineCode: string;
   /** null when the catalogue cannot name the line. */
   lineId: string | null;
+  /** The route that calls here. What an alert is matched on: 105 line numbers
+   *  have several LineCodes, and every unnamed line has the same `null`. */
+  routeCode: string;
   /** Destination label, already resolved by the card. */
   label: string;
 }
@@ -71,7 +74,7 @@ interface Props {
   /** Visible line codes, or null meaning "all". */
   visibleLines: ReadonlySet<string> | null;
   /** lineId of the alert armed at this stop, or null. */
-  alertLineId?: string | null;
+  alertRouteCodes?: readonly string[] | null;
   onToggleLine: (lineCode: string) => void;
   /** The user picked a line to alert on. The caller opens its own picker modal
    *  and closes this sheet; do not assume either happens here. */
@@ -92,7 +95,7 @@ export default function StopControlsSheet({
   schedules,
   initialLine = null,
   visibleLines,
-  alertLineId = null,
+  alertRouteCodes = null,
   onToggleLine,
   onPickAlarm,
   onClose,
@@ -108,17 +111,19 @@ export default function StopControlsSheet({
   /* Local, and seeded rather than derived, because a derived value would be
      recomputed — and would overwrite a tap on a badge — every time `lines` or
      `schedules` get a new identity, which for a card polling arrivals every
-     15s is constantly. Re-seeding is keyed on `initialLine` alone for the same
-     reason: it is the one prop that actually means "open on a different line
-     now", not "the same lines, refreshed". */
+     15s is constantly. Re-seeding is keyed on the sheet opening and on
+     `initialLine` for the same reason: those are what mean "open on this line
+     now", not "the same lines, refreshed". `initialLine` alone was not enough —
+     the sheet stays mounted, so opening A, switching to B, closing and opening A
+     again showed B. */
   const [selectedLine, setSelectedLine] = useState<string | null>(
     () => initialLine ?? linesWithTimetable[0]?.lineCode ?? null,
   );
   useEffect(() => {
     setSelectedLine(initialLine ?? linesWithTimetable[0]?.lineCode ?? null);
-    // See the comment above: only `initialLine` should trigger this.
+    // See the comment above for why nothing else may trigger this.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialLine]);
+  }, [mode, initialLine]);
 
   /* What is actually drawn, as distinct from what was chosen. `selectedLine`
      can legitimately point at a line with nothing to show yet — schedules
@@ -298,7 +303,7 @@ export default function StopControlsSheet({
                   </Text>
                   <ScrollView style={s.listFill} showsVerticalScrollIndicator={false}>
                     {lines.map((l) => {
-                      const armed = alertLineId != null && l.lineId === alertLineId;
+                      const armed = !!alertRouteCodes?.includes(l.routeCode);
                       return (
                         <Pressable
                           key={l.lineCode}

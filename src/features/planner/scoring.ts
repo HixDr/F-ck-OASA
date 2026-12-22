@@ -10,9 +10,12 @@
  * "Total: ~25 min" ended up next to "Arrive ~14:50" at 14:15.
  */
 
-import { parseSchedule, hhmmToMin, type LineSchedule } from '../../utils/scheduleUtils';
-import { getCachedScheduleAnyDay, getCachedRoutes } from '../../services/storage';
-import { getStopArrivals, rideTimeFromArrivals } from '../../services/api';
+import { parseSchedule, scheduleDirection, hhmmToMin, type LineSchedule } from '../../utils/scheduleUtils';
+import {
+  getCachedSchedule, getCachedScheduleAnyDay, getCachedRoutes, setCachedSchedule,
+} from '../../services/storage';
+import { getDailySchedule, getStopArrivals, isUsableSchedule, rideTimeFromArrivals } from '../../services/api';
+import { isOnline } from '../../services/network';
 import type { OasaArrival, OasaDailySchedule, OasaRoute } from '../../types';
 import type { TripLeg, TripOption, WaitSource } from './types';
 import { resolveRideTime, recordRideObservation } from './rideTimes';
@@ -28,6 +31,8 @@ import {
 const NO_SERVICE_WAIT_MIN = 240;
 /** Per-request budget for a live arrivals lookup. */
 const ARRIVALS_TIMEOUT_MS = 6_000;
+/** Same, for today's timetable. The search waits on these, once per line and day. */
+const SCHEDULE_TIMEOUT_MS = 5_000;
 
 /* ── Plan context ────────────────────────────────────────────── */
 
@@ -50,31 +55,15 @@ export interface PlanContext {
   headways: Map<string, number | null>;
 }
 
-/**
- * Resolve the schedule direction for a route.
- *
- * The base convention is verified against the live API and is NOT inverted
- * here: for a two-route line, index 0 is `come` and index ≥1 is `go`
- * (line 1153 ΠΕΙΡΑΙΑΣ - ΑΕΡ/ΝΑΣ: go = idx 1, come = idx 0). Two narrower
- * defects are fixed:
- *   (a) `findIndex` returning −1 used to fall into `'come'` as well, so an
- *       unknown route silently read the wrong half of the schedule;
- *   (b) circular lines have a single route, so idx 0 said `'come'` — but their
- *       schedule carries everything in `go` with `come: []`. parseSchedule
- *       already compensates internally, so this is belt-and-braces, but being
- *       explicit means the direction we log matches the direction we read.
- */
+/** Which half of the line's timetable a route runs on. An unknown route reads as
+ *  `go`, which is also where a circular line keeps everything. */
 export function resolveDirection(
   lineCode: string,
   routeCode: string,
   routes: Map<string, OasaRoute[] | null>,
 ): 'go' | 'come' {
-  const lineRoutes = routes.get(lineCode);
-  if (!lineRoutes || lineRoutes.length === 0) return 'go';
-  if (lineRoutes.length === 1) return 'go';   // circular — all times live in `go`
-  const ri = lineRoutes.findIndex((r) => r.RouteCode === routeCode);
-  if (ri < 0) return 'go';                    // unknown route — don't guess `come`
-  return ri === 0 ? 'come' : 'go';
+  const route = routes.get(lineCode)?.find((r) => r.RouteCode === routeCode);
+  return scheduleDirection(route?.RouteType);
 }
 
 /** Average gap between departures, ignoring overnight breaks. */
@@ -111,6 +100,31 @@ function schedFor(ctx: PlanContext, lineCode: string, routeCode: string): LineSc
 }
 
 /**
+ * Today's timetable for a line.
+ *
+ * The offline bundle holds the timetable of the day it was downloaded, and this
+ * used to plan on it whatever day it was: a bundle from Tuesday promised weekday
+ * buses on a Sunday. Another day's copy is now only for when today's is out of
+ * reach.
+ */
+async function scheduleForToday(lineCode: string): Promise<OasaDailySchedule | null> {
+  const today = await getCachedSchedule(lineCode);
+  if (isUsableSchedule(today)) return today;
+  if (isOnline()) {
+    const fresh = await withTimeout(
+      getDailySchedule(lineCode, { timeoutMs: SCHEDULE_TIMEOUT_MS }), SCHEDULE_TIMEOUT_MS,
+    );
+    if (isUsableSchedule(fresh)) {
+      await setCachedSchedule(lineCode, fresh!);
+      return fresh;
+    }
+    // Answered, with no departures: the line does not run today.
+    if (fresh) return fresh;
+  }
+  return getCachedScheduleAnyDay(lineCode);
+}
+
+/**
  * Load schedules, routes and headways for every line in `trips`, in parallel.
  */
 export async function buildPlanContext(
@@ -124,7 +138,7 @@ export async function buildPlanContext(
   const routes = new Map<string, OasaRoute[] | null>();
   await Promise.all(
     [...lines].map(async (lc) => {
-      const [sched, rts] = await Promise.all([getCachedScheduleAnyDay(lc), getCachedRoutes(lc)]);
+      const [sched, rts] = await Promise.all([scheduleForToday(lc), getCachedRoutes(lc)]);
       schedules.set(lc, sched);
       routes.set(lc, rts);
     }),
@@ -268,6 +282,7 @@ export function applyTripClock(trip: TripOption, ctx: PlanContext): void {
   let maxWait = 0;
   let noService = false;
   let liveRides = 0;
+  let liveWaits = 0;
   let estimateRides = 0;
 
   for (let i = 0; i < trip.legs.length; i++) {
@@ -285,6 +300,7 @@ export function applyTripClock(trip: TripOption, ctx: PlanContext): void {
     leg.scheduledTime = wait.scheduledTime;
     leg.noServiceToday = wait.noService;
     if (wait.noService) noService = true;
+    if (wait.source === 'live') liveWaits++;
     if (wait.waitMin > maxWait) maxWait = wait.waitMin;
 
     t += wait.waitMin;
@@ -324,7 +340,10 @@ export function applyTripClock(trip: TripOption, ctx: PlanContext): void {
   trip.arrivalTimeStr = minToHHMM(trip.arriveMin);
   trip.maxWaitMin = maxWait;
   trip.noService = noService;
-  trip.confidence = liveRides === trip.legs.length
+  /* A measured ride after a wait read off the timetable is not a live trip: when
+     the live bus was too soon to catch, the card said "Live times" and an exact
+     arrival for a bus nobody had seen. */
+  trip.confidence = liveRides === trip.legs.length && liveWaits === trip.legs.length
     ? 'measured'
     : estimateRides === trip.legs.length
       ? 'estimated'
@@ -410,7 +429,6 @@ export function rankTrips(trips: TripOption[], ctx: PlanContext): TripOption[] {
  * raw walk + ride, so the context only loads schedules for plausible lines.
  */
 export function roughTrim(trips: TripOption[], nowMin: number, limit: number): TripOption[] {
-  if (trips.length <= limit) return trips;
   const mult = getTrafficMultiplier(nowMin);
   const keyed = trips.map((trip) => {
     let t = trip.walkToOriginMin + trip.walkFromDestMin + UNKNOWN_WAIT_MIN * trip.legs.length;
@@ -418,7 +436,43 @@ export function roughTrim(trips: TripOption[], nowMin: number, limit: number): T
     return { trip, t };
   });
   keyed.sort((a, b) => a.t - b.t);
-  return keyed.slice(0, limit).map((k) => k.trip);
+  /* A few per set of buses, not one: which stop to board at also depends on the
+     waits, and those are not known yet. Without the cap one itinerary with forty
+     ways to get off filled the whole list. */
+  const perRoute = new Map<string, number>();
+  return keyed
+    .filter(({ trip }) => {
+      const n = (perRoute.get(routesKey(trip)) ?? 0) + 1;
+      perRoute.set(routesKey(trip), n);
+      return n <= VARIANTS_PER_ROUTE;
+    })
+    .slice(0, limit)
+    .map((k) => k.trip);
+}
+
+/** Boarding and alighting variants of one itinerary that get the full clock. */
+const VARIANTS_PER_ROUTE = 4;
+
+function routesKey(trip: TripOption): string {
+  return trip.legs.map((leg) => leg.routeCode).join('>');
+}
+
+/**
+ * One trip per set of buses, the one that arrives first with the least walking.
+ *
+ * Every stop near the destination is a different trip to the search, and the same
+ * trip to the person reading the list: it showed one itinerary six times.
+ */
+export function bestPerRoute(trips: TripOption[]): TripOption[] {
+  const walk = (t: TripOption) => t.walkToOriginMin + t.walkFromDestMin + t.transferWalkMin;
+  const best = new Map<string, TripOption>();
+  for (const trip of trips) {
+    const key = routesKey(trip);
+    const cur = best.get(key);
+    if (!cur || trip.arriveMin < cur.arriveMin
+      || (trip.arriveMin === cur.arriveMin && walk(trip) < walk(cur))) best.set(key, trip);
+  }
+  return [...best.values()];
 }
 
 /** Keep the plausible tail after the clock has run. Sorted before the slice —

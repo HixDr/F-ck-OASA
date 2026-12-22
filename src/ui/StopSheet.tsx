@@ -5,18 +5,12 @@
  * coming". They drifted: Live gained arrival alerts, an all-lines expander and
  * a next-departure row; Nearby never did, purely because it was written second.
  * This is the union of the two, so a capability added here shows up on both.
- *
- * The alert lifecycle lives here rather than in either screen. It is the same
- * three pieces of state (threshold, in-flight, failure reason) plus the same
- * "one alert at a time" replacement notice on both screens, and duplicating it
- * is exactly how the two cards diverged in the first place.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { lineBadge, spokenLine } from '../utils/lineLabels';
 import {
   ActivityIndicator,
-  Alert,
   ScrollView,
   StyleSheet,
   Text,
@@ -26,15 +20,9 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, font, fontScaleCap, onAccent, radius, spacing } from '../theme';
-import {
-  startAlertWatch,
-  stopAlertWatch,
-  subscribeAlertConfig,
-  type AlertConfig,
-} from '../services/notifications';
-import AlertPickerModal from '../components/AlertPickerModal';
-import BottomSheet from './BottomSheet';
+import BottomSheet, { sheetHeight } from './BottomSheet';
 import Pressable from './Pressable';
+import { useArrivalAlert } from './useArrivalAlert';
 
 /**
  * Fractions of the available height the sheet settles on.
@@ -44,18 +32,12 @@ import Pressable from './Pressable';
  */
 export const STOP_SHEET_SNAPS = [0.3, 0.7];
 
-/**
- * Height the collapsed sheet occupies, or 0 when closed.
- *
- * Mirrors `BottomSheet`'s own `winH - insets.top` so the two agree on what
- * "30%" means; a control lifted by a slightly wrong number still ends up
- * underneath the sheet, which is the bug this exists to avoid.
- */
+/** Height the collapsed sheet occupies, or 0 when closed. */
 export function useStopSheetInset(open: boolean): number {
   const { height } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   if (!open) return 0;
-  return Math.round(STOP_SHEET_SNAPS[0] * Math.max(1, height - insets.top));
+  return sheetHeight(STOP_SHEET_SNAPS[0], height, insets);
 }
 
 /**
@@ -82,6 +64,14 @@ export interface StopSheetStop {
   lng: number;
 }
 
+/** One bus on its way to the stop. */
+export interface StopSheetArrival {
+  min: number;
+  color: string;
+  vehicle: string;
+  routeCode: string;
+}
+
 interface Props {
   stop: StopSheetStop;
   /** The user's accent color. */
@@ -98,8 +88,10 @@ interface Props {
    * Arrivals for the single line the screen is tracking, already sorted and
    * colored. Omit on screens that are not scoped to one line.
    */
-  arrivals?: Array<{ min: number; color: string }> | null;
+  arrivals?: StopSheetArrival[] | null;
   arrivalsLoading?: boolean;
+  /** Follow that bus. */
+  onPressArrival?: (arrival: StopSheetArrival) => void;
 
   /** Next scheduled departure, "HH:MM". Needs a timetable for one known line. */
   nextDeparture?: string | null;
@@ -131,6 +123,7 @@ export default function StopSheet({
   onToggleSaved,
   arrivals,
   arrivalsLoading = false,
+  onPressArrival,
   nextDeparture,
   lines,
   linesLoading = false,
@@ -140,69 +133,14 @@ export default function StopSheet({
   alert,
 }: Props) {
   const onAccentColor = onAccent(accentColor);
+  const insets = useSafeAreaInsets();
 
   /* ── Arrival alert ─────────────────────────────────────────── */
 
-  const [armed, setArmed] = useState<AlertConfig | null>(null);
-  useEffect(() => subscribeAlertConfig(setArmed), []);
-
-  const [showPicker, setShowPicker] = useState(false);
-  const [threshold, setThreshold] = useState('5');
-  const [alertError, setAlertError] = useState<string | null>(null);
-  const [alertBusy, setAlertBusy] = useState(false);
-
-  // Selecting another stop reuses this component rather than remounting it, so
-  // a half-finished dialog would otherwise carry over onto the new stop.
-  useEffect(() => {
-    setShowPicker(false);
-    setAlertError(null);
-  }, [stop.code]);
-
-  const armedHere = armed?.stopCode === stop.code;
-  // An alert scoped to no routes can never match anything, and the routes for
-  // this stop may still be in flight.
-  const canArm = !!alert && alert.routeCodes.length > 0;
-
-  const toggleAlert = useCallback(() => {
-    if (armedHere) {
-      stopAlertWatch();
-      setShowPicker(false);
-      return;
-    }
-    setShowPicker((v) => !v);
-  }, [armedHere]);
-
-  const confirmAlert = useCallback(async () => {
-    if (!alert) return;
-    const min = Number.parseInt(threshold, 10);
-    if (!Number.isFinite(min) || min <= 0) return;
-    setAlertBusy(true);
-    setAlertError(null);
-    const res = await startAlertWatch({
-      stopCode: stop.code,
-      stopName: stop.name,
-      thresholdMin: min,
-      lineId: alert.lineId,
-      routeCodes: alert.routeCodes,
-      color: accentColor,
-    });
-    setAlertBusy(false);
-    if (!res.ok) {
-      // Keep the dialog open with the reason. Firing and forgetting made a
-      // notifications denial look exactly like success.
-      setAlertError(res.message);
-      return;
-    }
-    setShowPicker(false);
-    // Only one alert can be armed at a time; arming this one cancelled the
-    // other, and saying nothing about it is silent data loss.
-    if (res.replaced) {
-      Alert.alert(
-        'Alert moved',
-        `Your alert for ${lineBadge(res.replaced.lineId)} at ${res.replaced.stopName} was cancelled.`,
-      );
-    }
-  }, [alert, threshold, stop.code, stop.name, accentColor]);
+  const bell = useArrivalAlert(
+    alert ? { ...alert, stopCode: stop.code, stopName: stop.name } : null,
+    accentColor,
+  );
 
   /* ── Lines ─────────────────────────────────────────────────── */
 
@@ -279,16 +217,16 @@ export default function StopSheet({
           </Pressable>
           {alert && (
             <Pressable
-              onPress={toggleAlert}
-              disabled={!canArm && !armedHere}
+              onPress={bell.toggle}
+              disabled={!bell.enabled}
               accessibilityRole="button"
-              accessibilityLabel={armedHere ? 'Cancel the arrival alert for this stop' : 'Set an arrival alert for this stop'}
-              accessibilityState={{ selected: armedHere, disabled: !canArm && !armedHere }}
+              accessibilityLabel={bell.armed ? 'Cancel the arrival alert for this stop' : 'Set an arrival alert for this stop'}
+              accessibilityState={{ selected: bell.armed, disabled: !bell.enabled }}
             >
               <Ionicons
-                name={armedHere ? 'notifications' : 'notifications-outline'}
+                name={bell.armed ? 'notifications' : 'notifications-outline'}
                 size={18}
-                color={armedHere ? colors.warning : colors.textMuted}
+                color={bell.armed ? colors.warning : colors.textMuted}
               />
             </Pressable>
           )}
@@ -309,26 +247,14 @@ export default function StopSheet({
         </View>
       )}
 
-      {alert && (
-        <AlertPickerModal
-          visible={showPicker}
-          subtitle={`${lineBadge(alert.lineId)} at ${stop.name}`}
-          threshold={threshold}
-          onChangeThreshold={setThreshold}
-          accentColor={accentColor}
-          errorMessage={alertError}
-          busy={alertBusy}
-          onCancel={() => { setShowPicker(false); setAlertError(null); }}
-          onConfirm={confirmAlert}
-        />
-      )}
+      {bell.picker}
 
       {/* One scroller for the whole body: the sheet's own height is the thing
           the user resizes, so nested independently-scrolling regions inside it
           just create two ways to be lost. */}
       <ScrollView
         style={s.body}
-        contentContainerStyle={s.bodyContent}
+        contentContainerStyle={[s.bodyContent, { paddingBottom: spacing.lg + insets.bottom }]}
         showsVerticalScrollIndicator={false}
       >
         {arrivals !== undefined && (
@@ -337,10 +263,20 @@ export default function StopSheet({
           ) : arrivals && arrivals.length > 0 ? (
             <View style={s.arrivalRow}>
               {arrivals.map((a, i) => (
-                <View key={i} style={[s.arrivalBadge, { backgroundColor: a.color }]}>
+                <Pressable
+                  key={i}
+                  style={[s.arrivalBadge, { backgroundColor: a.color }]}
+                  onPress={() => onPressArrival?.(a)}
+                  hitSlop={ARRIVAL_HIT_SLOP}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Bus in ${a.min} minute${a.min === 1 ? '' : 's'}`}
+                  accessibilityHint="Follows this bus on the map"
+                >
+                  <Ionicons name="locate" size={12} color={onAccent(a.color)} />
                   <Text style={[s.arrivalMin, { color: onAccent(a.color) }]} maxFontSizeMultiplier={fontScaleCap.figure}>{a.min} min</Text>
-                </View>
+                </Pressable>
               ))}
+              <Text style={s.trackHint}>Tap a time to follow that bus</Text>
             </View>
           ) : (
             <Text style={s.empty}>No arrivals right now</Text>
@@ -378,6 +314,9 @@ export default function StopSheet({
 /** Google's walking-directions blue — matches the dashed route drawn on the map. */
 const WALK_BLUE = '#4285F4';
 
+/** The badges are ~22dp tall; this brings the target up to a fingertip. */
+const ARRIVAL_HIT_SLOP = { top: 11, bottom: 11, left: 4, right: 4 };
+
 const NUM = font.num;
 
 const s = StyleSheet.create({
@@ -400,11 +339,15 @@ const s = StyleSheet.create({
   },
   walkText: { color: WALK_BLUE, fontSize: font.size.label, fontWeight: '600', ...NUM },
   body: { flex: 1, marginTop: spacing.sm },
-  bodyContent: { paddingHorizontal: spacing.md, paddingBottom: spacing.lg },
+  bodyContent: { paddingHorizontal: spacing.md },
   spinner: { marginTop: spacing.sm, alignSelf: 'flex-start' },
   empty: { color: colors.textMuted, fontSize: font.size.label, marginTop: spacing.xs },
-  arrivalRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  arrivalRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: spacing.sm },
+  trackHint: { color: colors.textMuted, fontSize: font.size.micro },
   arrivalBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
     paddingHorizontal: spacing.sm,
     paddingVertical: spacing.xxs,
     borderRadius: radius.sm,

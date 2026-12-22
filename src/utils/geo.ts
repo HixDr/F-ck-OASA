@@ -2,6 +2,9 @@
  * Geo utilities — bearing, distance helpers.
  */
 
+/** Metres per degree of latitude. Good to ~0.1% anywhere in Attica. */
+export const M_PER_DEG_LAT = 111_320;
+
 /** Great-circle distance in metres between two lat/lng points. */
 export function haversineM(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const toRad = Math.PI / 180;

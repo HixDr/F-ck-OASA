@@ -60,21 +60,6 @@ if (!googleMapsApiKey) {
 }
 
 /**
- * Cloud-based map style ID.
- *
- * The new Google Maps renderer (maps_core) ignores the legacy JSON
- * `customMapStyle` prop, which is why the dark theme silently stopped applying
- * and the app started drawing a stark white map inside an OLED-black UI. Cloud
- * styling is the supported replacement: the style lives against this Map ID in
- * the Cloud Console rather than in the bundle.
- *
- * Not a secret — a Map ID is a public identifier and is visible in tile
- * requests — so it has a committed default and does not gate the build the way
- * the API key does. Override per-environment with GOOGLE_MAPS_MAP_ID.
- */
-const googleMapsMapId = process.env.GOOGLE_MAPS_MAP_ID || 'e5d6168c8f0f60a4fe8c9747';
-
-/**
  * Optional application-id suffix, for a build that installs *alongside* the
  * real app instead of replacing it.
  *
@@ -87,10 +72,9 @@ const googleMapsMapId = process.env.GOOGLE_MAPS_MAP_ID || 'e5d6168c8f0f60a4fe8c9
  * diagnosed from its own diagnostics, and the alternative to this suffix is
  * uninstalling the user's app to get at a debuggable one.
  *
- * The Maps key is restricted to the real package, so a suffixed build shows a
- * blank basemap. Everything drawn *over* the map — markers, polylines, controls
- * — and every gesture still behaves normally, which is enough for anything but
- * judging the tiles.
+ * The Maps key allows the `.dev` package only when the APK carries the usual
+ * Android debug signature. With any other one the basemap stays blank, while
+ * everything drawn over it still works.
  *
  * Unset in CI, so releases are unaffected.
  */
@@ -168,7 +152,6 @@ export default ({ config }: ConfigContext): ExpoConfig => ({
   ],
   extra: {
     router: {},
-    googleMapsMapId,
     eas: {
       projectId: "4fab4ff0-2a2e-4acb-ba11-d827c6c0ad26",
     },

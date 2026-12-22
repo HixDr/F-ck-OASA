@@ -417,7 +417,26 @@ const CACHE_TTL = 24 * 60 * 60 * 1000; // 24 hours
  *  an infinite TTL meant new or renamed lines never showed up again. */
 const OFFLINE_CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 
+/** Whether the catalogue on disk is inside its TTL, as far as this session has
+ *  seen. Synchronous because a query's `staleTime` has to answer at once. */
+let _linesFresh = false;
+
+export function hasFreshCachedLines(): boolean {
+  return _linesFresh;
+}
+
+/** The catalogue whatever its age. Only for when the network has failed. */
+export async function getCachedLinesAnyAge(): Promise<OasaLine[] | null> {
+  try {
+    const parsed = parseJson<OasaLine[]>(await AsyncStorage.getItem(LINES_CACHE_KEY), []);
+    return Array.isArray(parsed) && parsed.length > 0 ? codesAsText(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getCachedLines(): Promise<OasaLine[] | null> {
+  _linesFresh = false;
   try {
     const [[, tsRaw], [, raw]] = await AsyncStorage.multiGet([LINES_CACHE_TS_KEY, LINES_CACHE_KEY]);
     if (!tsRaw || !raw) return null;
@@ -434,6 +453,7 @@ export async function getCachedLines(): Promise<OasaLine[] | null> {
        where the rider expects the number on the front of the bus, 937 for
        140. `setCachedLines` will not write one, and this will not serve one. */
     if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    _linesFresh = true;
     return codesAsText(parsed) as OasaLine[];
   } catch {
     return null;
@@ -448,6 +468,7 @@ export async function setCachedLines(lines: OasaLine[]): Promise<void> {
      for a day, or a week with the offline bundle downloaded. Keeping the older
      good copy is strictly better than replacing it with nothing. */
   if (!Array.isArray(lines) || lines.length === 0) return;
+  _linesFresh = true;
   try {
     await AsyncStorage.multiSet([
       [LINES_CACHE_KEY, JSON.stringify(lines)],
@@ -459,16 +480,20 @@ export async function setCachedLines(lines: OasaLine[]): Promise<void> {
 }
 
 /**
- * Drop the cached line catalogue so the next read goes to the network.
+ * Expire the cached line catalogue so the next read goes to the network.
  *
  * For when the catalogue on disk turns out not to name the LineCodes the route
- * lists actually reference. That is not a miss the TTL can fix — the copy is
- * inside its window and simply wrong about the network — so the only way back
- * is to throw it away. `useCatalogueHeal` is the caller, once per session.
+ * lists actually reference: the copy is inside its window and simply wrong about
+ * the network. `useCatalogueHeal` is the caller, once per session.
+ *
+ * Expires rather than deletes. The names it does have are still right, and the
+ * refetch can fail — deleting first left an app that healed itself in a tunnel
+ * with no line names at all.
  */
-export async function clearCachedLines(): Promise<void> {
+export async function expireCachedLines(): Promise<void> {
+  _linesFresh = false;
   try {
-    await AsyncStorage.multiRemove([LINES_CACHE_KEY, LINES_CACHE_TS_KEY]);
+    await AsyncStorage.removeItem(LINES_CACHE_TS_KEY);
   } catch {
     // Best-effort — a failure here just means the stale copy lives out its TTL.
   }
@@ -669,7 +694,7 @@ export function warmPlannerCaches(): Promise<void> {
 
 /** True when the cached schedule for `lineCode` was fetched in today's
  *  service day. Nothing else says which day a cached timetable is for. */
-function isScheduleFromToday(lineCode: string): boolean {
+export function isScheduleFromToday(lineCode: string): boolean {
   const at = _schedFetchedAt[lineCode];
   return at != null && athensServiceDay(at) === athensServiceDay();
 }

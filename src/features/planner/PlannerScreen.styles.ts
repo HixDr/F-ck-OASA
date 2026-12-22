@@ -153,11 +153,6 @@ export const s = StyleSheet.create({
   resultScroll: {
     flex: 1,
   },
-  /** Padding belongs on the content, not the scroller — on the latter it just
-   *  shrinks the viewport and the last card still ends flush with the edge. */
-  resultScrollContent: {
-    paddingBottom: spacing.xl,
-  },
   resultCard: {
     backgroundColor: colors.card,
     borderRadius: radius.lg,

@@ -11,7 +11,7 @@
  * 60 times a second, forever, even with every bus parked.
  */
 
-import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Animated, Easing, StyleSheet, View } from 'react-native';
 import { MarkerAnimated } from 'react-native-maps';
 import { Ionicons } from '@expo/vector-icons';
@@ -23,6 +23,8 @@ export interface RawBus {
   id: string;
   lat: number;
   lng: number;
+  /** When the feed says the bus was there, as OASA writes it. */
+  seen?: string;
 }
 
 interface Props {
@@ -36,6 +38,14 @@ interface Props {
   color: string;
   /** Tween length — pass the poll interval so a tween ends as the next lands. */
   durationMs: number;
+  /** The pin for `trackedId`. */
+  trackedImageUri: string | null;
+  /** The bus being followed, if any. It stands out and the rest step back. */
+  trackedId: string | null;
+  /** Buses whose position is too old to call live — drawn faded. */
+  oldIds: ReadonlySet<string>;
+  /** Tapping a bus follows it. */
+  onPress: (id: string) => void;
   /** Feed is stale (offline cache): dim the pins and stop animating. */
   stale: boolean;
   /** False while the screen is unfocused — no animation off-screen. */
@@ -45,6 +55,9 @@ interface Props {
 /* ── One vehicle ─────────────────────────────────────────────── */
 
 interface MarkerProps {
+  id: string;
+  tracked: boolean;
+  onPress: (id: string) => void;
   plan: BusPlan;
   imageUri: string | null;
   color: string;
@@ -52,7 +65,11 @@ interface MarkerProps {
   animate: boolean;
 }
 
-const BusMarker = memo(function BusMarker({ plan, imageUri, color, opacity, animate }: MarkerProps) {
+const BusMarker = memo(function BusMarker({
+  id, tracked, onPress, plan, imageUri, color, opacity, animate,
+}: MarkerProps) {
+  const handlePress = useCallback(() => onPress(id), [onPress, id]);
+
   /** Position to render when nothing is animating. */
   const restRef = useRef<{ latitude: number; longitude: number }>(
     plan.snapTo ?? plan.from ?? { latitude: 0, longitude: 0 },
@@ -143,14 +160,15 @@ const BusMarker = memo(function BusMarker({ plan, imageUri, color, opacity, anim
   // An `image` marker has no view to rasterize, so tracking is pure waste:
   // Android defaults it to true and iOS leaves GMSMarker.tracksViewChanges YES.
   // The fallback marker does have children, and needs one burst to appear.
-  const fallback = useMarkerTracking([imageUri == null]);
+  const fallback = useMarkerTracking([imageUri == null, tracked]);
 
   return (
     <MarkerAnimated
       coordinate={coordinate}
       anchor={imageUri ? BUS_ANCHOR : CENTER_ANCHOR}
-      zIndex={1100}
+      zIndex={tracked ? 1101 : 1100}
       opacity={opacity}
+      onPress={handlePress}
       tracksViewChanges={imageUri ? false : fallback.tracksViewChanges}
       image={imageUri ? { uri: imageUri } : undefined}
     >
@@ -158,7 +176,7 @@ const BusMarker = memo(function BusMarker({ plan, imageUri, color, opacity, anim
         // Fallback when the SVG→PNG capture never produced a bitmap. Without
         // it a failed capture meant no bus markers at all for the session.
         <View
-          style={[s.fallbackPin, { backgroundColor: color }]}
+          style={[s.fallbackPin, { backgroundColor: color }, tracked && s.fallbackTracked]}
           collapsable={false}
           onLayout={fallback.onLayout}
         >
@@ -171,11 +189,16 @@ const BusMarker = memo(function BusMarker({ plan, imageUri, color, opacity, anim
 
 const BUS_ANCHOR = { x: 0.5, y: BUS_MARKER_ANCHOR_Y };
 const CENTER_ANCHOR = { x: 0.5, y: 0.5 };
+/** A position that is a memory rather than a live bus. */
+const OPACITY_OLD = 0.35;
+/** The other buses while one is being followed. */
+const OPACITY_OTHER = 0.55;
 
 /* ── Layer ───────────────────────────────────────────────────── */
 
 const BusLayer = memo(function BusLayer({
-  buses, route, imageUri, color, durationMs, stale, active,
+  buses, route, imageUri, trackedImageUri, trackedId, oldIds, onPress,
+  color, durationMs, stale, active,
 }: Props) {
   // Lazy init — `useRef(new BusInterpolator())` constructs and throws away an
   // instance on every single render.
@@ -204,7 +227,6 @@ const BusLayer = memo(function BusLayer({
     setPlans(new Map(next.map((p) => [p.id, p])));
   }, [buses, route, durationMs]);
 
-  const opacity = stale ? 0.35 : 1;
   const animate = active && !stale;
 
   return (
@@ -212,15 +234,20 @@ const BusLayer = memo(function BusLayer({
       {buses.map((bus) => {
         const plan = plans.get(bus.id);
         if (!plan) return null;
+        const tracked = bus.id === trackedId;
+        const faded = stale || oldIds.has(bus.id);
         return (
           <BusMarker
             // Never key on staleness: it unmounted and remounted every marker
             // the moment the feed went cold.
             key={`bus-${bus.id}`}
+            id={bus.id}
+            tracked={tracked}
+            onPress={onPress}
             plan={plan}
-            imageUri={imageUri}
+            imageUri={tracked ? trackedImageUri ?? imageUri : imageUri}
             color={color}
-            opacity={opacity}
+            opacity={faded ? OPACITY_OLD : trackedId && !tracked ? OPACITY_OTHER : 1}
             animate={animate}
           />
         );
@@ -237,4 +264,5 @@ const s = StyleSheet.create({
     borderWidth: 2, borderColor: '#FFFFFF',
     alignItems: 'center', justifyContent: 'center',
   },
+  fallbackTracked: { borderWidth: 3, transform: [{ scale: 1.2 }] },
 });

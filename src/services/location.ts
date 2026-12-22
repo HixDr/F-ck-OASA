@@ -108,11 +108,6 @@ export function getHeading(): number | null {
   return _heading;
 }
 
-/** Outcome of the last `initLocation()`. */
-export function getLocationStatus(): LocationInit {
-  return _init;
-}
-
 /**
  * Subscribe to live position updates. Returns an unsubscribe function.
  *
@@ -147,6 +142,15 @@ export function subscribeHeading(cb: (h: number | null) => void): () => void {
 export async function initLocation(): Promise<LocationInit> {
   if (_started) return _init;
 
+  /* Before the permission, not after it was granted: allowing it later in Android's
+     settings and coming back is a return to the foreground, and with nobody
+     listening the app had no position until it was restarted. */
+  _appUnsub ??= onAppActiveChange((active) => {
+    // Watching from a pocket burns battery for nobody.
+    if (_started) void _sync();
+    else if (active) void _startIfGranted();
+  });
+
   try {
     const { status } = await Location.requestForegroundPermissionsAsync();
     if (status !== 'granted') {
@@ -158,6 +162,20 @@ export async function initLocation(): Promise<LocationInit> {
     return _init;
   }
 
+  return _start();
+}
+
+/** The permission was refused at boot; see whether it still is. Never prompts. */
+async function _startIfGranted(): Promise<void> {
+  try {
+    const { status } = await Location.getForegroundPermissionsAsync();
+    if (status === 'granted' && !_started) await _start();
+  } catch {
+    // Asked again the next time the app comes to the front.
+  }
+}
+
+async function _start(): Promise<LocationInit> {
   _started = true;
   _init = { status: 'ok', heading: false };
 
@@ -169,22 +187,9 @@ export async function initLocation(): Promise<LocationInit> {
     // Purely an optimisation; the watch below is the real source.
   }
 
-  if (!_appUnsub) {
-    // Watching from a pocket burns battery for nobody.
-    _appUnsub = onAppActiveChange(() => { void _sync(); });
-  }
   await _sync();
   _init = { ..._init, heading: _headingSub !== null };
   return _init;
-}
-
-/** Stop all watchers and release the AppState hook. Idempotent. */
-export function stopLocation(): void {
-  _started = false;
-  _highAccuracyLeases = 0;
-  _appUnsub?.();
-  _appUnsub = null;
-  void _sync();
 }
 
 /**

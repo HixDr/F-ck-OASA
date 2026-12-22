@@ -10,6 +10,7 @@
 
 import React from 'react';
 import { View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing } from '../theme';
 import { mapStyles as ms } from '../theme/mapStyles';
@@ -42,6 +43,8 @@ interface Props {
 export default function MapControls({
   toggles, accentColor, onRecenter, bottomOffset = 0, children,
 }: Props) {
+  // The map runs on behind the phone's buttons; a sheet already clears them.
+  const insets = useSafeAreaInsets();
   return (
     <>
       <View style={ms.topControls}>
@@ -59,7 +62,7 @@ export default function MapControls({
         ))}
       </View>
 
-      <View style={[ms.bottomControls, bottomOffset > 0 && { bottom: spacing.lg + bottomOffset }]}>
+      <View style={[ms.bottomControls, { bottom: spacing.lg + (bottomOffset || insets.bottom) }]}>
         <Pressable
           style={ms.locationBtn}
           onPress={onRecenter}

@@ -11,6 +11,9 @@ Built with React Native + Expo, TypeScript, and react-native-maps.
   and fall back to distance estimates elsewhere; the results panel says which is which instead of
   quoting a confident wrong number
 - **Full offline mode** — download all stops, routes, and schedules for use without internet
+- **Track a bus** — follow one bus on the map and count down to your stop, whether you are waiting
+  for it or sitting on it. Tap a bus, tap an arrival time, or tap a line on a saved stop. The bell
+  watches that one bus with the app closed
 - **Arrival alerts** — get notified when a bus is within X minutes of your stop
 - **Dark mode map** — full dark-themed Google Maps
 - **Saved stops dashboard** — per-stop arrival board with line filtering and inline schedule
@@ -33,7 +36,7 @@ src/
   data/                  Static data (metro polylines, stamps, user marker)
   utils/                 Pure helpers (schedule parsing, geo, color)
   services/
-    api.ts               OASA telematics client (HTTPS first, HTTP failover)
+    api.ts               OASA telematics client (HTTPS only)
     appState.ts          AppState → React Query focusManager bridge; single
                          place to subscribe to foreground/background
     network.ts           NetInfo → React Query onlineManager bridge
@@ -50,7 +53,7 @@ src/
     search/              SearchScreen
     planner/             PlannerScreen + routing engine (index, scan, extraction,
                          ride times, scoring)
-    map/                 LiveMapScreen, NearbyMapScreen, bus interpolation, map utils
+    map/                 LiveMapScreen, NearbyMapScreen, bus interpolation and tracking, map utils
     settings/            SettingsProvider (icon style, preferences)
 plugins/
   withAndroidOptimizations.js
@@ -89,6 +92,15 @@ See **[docs/device-testing-wsl2.md](docs/device-testing-wsl2.md)**. Read it befo
 rather than after: three unrelated problems all present as "adb is hanging", including two adb
 binaries fighting over one server — which looks exactly like the phone dropping its wireless
 connection every few minutes.
+
+### Tests
+
+```bash
+npm test
+```
+
+Type-check plus node's own test runner, no framework. `tests/ts-resolve.mjs` lets a test load app
+modules and swap the native ones. `tests/fixtures/` holds buses recorded from the live API.
 
 ### Keeping Expo packages in sync
 

@@ -160,7 +160,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation } from 'expo-router';
 import MapView, { PROVIDER_GOOGLE, type EdgePadding, type Region } from 'react-native-maps';
 import { colors } from '../theme';
-import { GOOGLE_DARK_STYLE, GOOGLE_MAP_ID } from '../theme/googleMapStyle';
+import { GOOGLE_DARK_STYLE } from '../theme/googleMapStyle';
 import { useInitialRegion } from '../hooks/useInitialRegion';
 import { mapNow, mapPerf } from '../utils/mapPerf';
 
@@ -295,7 +295,8 @@ export interface MapSurfaceSpec {
   mapPadding?: EdgePadding;
   onPress?: (e: PressEvent) => void;
   onLongPress?: (e: PressEvent) => void;
-  onRegionChangeStart?: () => void;
+  /** `byUser` is false when the app itself moved the camera. */
+  onRegionChangeStart?: (byUser: boolean) => void;
   onRegionChangeComplete?: (region: Region) => void;
 }
 
@@ -574,25 +575,45 @@ export function MapHost() {
 
   /* ── Native callbacks ─────────────────────────────────────── */
 
+  /* The state above outlives any one host. When Android starts the Activity again
+     in the same process, the new copy of the app comes up before the old one is
+     gone, and read "the map is loaded" off the old one's map: it framed the line
+     on that, and drew no stops on its own. So a new host starts the state over,
+     and from then on an old host has no say in it.
+
+     A layout effect, so that it runs before any screen's effects act on what the
+     old host left behind. */
+  useLayoutEffect(() => {
+    hostMap = null;
+    setPhase('idle');
+  }, []);
+
+  const ownMap = useRef<MapView | null>(null);
   const onMapRef = useCallback((instance: MapView | null) => {
+    ownMap.current = instance;
     hostMap = instance;
+    return () => { if (hostMap === instance) hostMap = null; };
   }, []);
 
   const onMapReady = useCallback(() => {
+    if (ownMap.current !== hostMap) return;
     mapPerf('map host onMapReady');
     setPhase('ready');
   }, []);
 
   const onMapLoaded = useCallback(() => {
+    if (ownMap.current !== hostMap) return;
     mapPerf('map host onMapLoaded');
     setPhase('loaded');
   }, []);
 
-  const onRegionChangeStart = useCallback(() => {
-    claimSpec?.onRegionChangeStart?.();
+  const onRegionChangeStart = useCallback((e: { nativeEvent: { isGesture?: boolean } }) => {
+    if (ownMap.current !== hostMap) return;
+    claimSpec?.onRegionChangeStart?.(e.nativeEvent.isGesture === true);
   }, []);
 
   const onRegionChangeComplete = useCallback((region: Region) => {
+    if (ownMap.current !== hostMap) return;
     /* Recorded from the idle event rather than `getCamera()` so the remembered
        viewport needs no promise and cannot land after the screen has gone. Our
        own handover produces one of these too, which is what seeds the record. */
@@ -641,10 +662,6 @@ export function MapHost() {
         style={hs.map}
         initialRegion={bootRegion}
         customMapStyle={GOOGLE_DARK_STYLE}
-        // Without the Map ID the new Google renderer ignores `customMapStyle`
-        // outright and honours only the cloud style attached to the ID; the pair
-        // covers both renderers. See theme/googleMapStyle.
-        googleMapId={GOOGLE_MAP_ID}
         // The native map surface is a child view covering the full bounds, so it
         // paints over the black RN background with its own loading colour — white
         // by default, a flashbang in a pure-black UI. `loadingEnabled` is not
@@ -737,14 +754,25 @@ export function useMapSurface(spec: MapSurfaceSpec): MapSurface {
      commit and the markers never lag the screen's own state by a visible frame.
      It cannot loop: the host re-rendering does not re-render this screen.
 
-     `!focused && !holdsSurface` is the contention rule in one line. A focused
-     screen takes the surface, from whoever had it. A blurred screen that still
-     has it keeps it up to date — that is the screen being popped, whose map must
-     stay on screen until its animation is over. A blurred screen that has lost
-     it does nothing at all, which is what stops a line map two deep in the stack
-     from drawing its stops over the screen on top of it. */
+     Who may claim. A screen takes the surface, from whoever had it, at the moment
+     it gains focus. After that it keeps it up to date for as long as it has it,
+     focused or not — that covers the screen being popped, whose map must stay on
+     screen until its animation is over. A screen that has lost it does nothing at
+     all, which is what stops a line map two deep in the stack from drawing its
+     stops over the screen on top of it. The one way back without a focus change
+     is a surface nobody holds.
+
+     Taking it on every focused render instead assumed there is only ever one
+     focused screen. There can be two: Android may start the Activity twice in a
+     row, as it does when an update replaces the app while it is open, and both
+     copies of the app then run until the first is torn down. They took the map
+     from each other without end, and the teardown never got a turn. */
+  const hadFocus = useRef(false);
   useLayoutEffect(() => {
-    if (!focused && !holdsSurface) return;
+    const gained = focused && !hadFocus.current;
+    hadFocus.current = focused;
+    const free = focused && claimId === null;
+    if (!gained && !free && claimId !== id) return;
     claim(id, { ...spec, frame, reveal: settled });
   });
 

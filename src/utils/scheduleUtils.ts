@@ -80,6 +80,22 @@ export function hhmmToMin(t: string): number | null {
 }
 
 /**
+ * Which half of a line's timetable a route runs on.
+ *
+ * OASA says so on the route itself: `RouteType` 1 runs the way the line's name
+ * reads, A to B, and its departures are in `go`; 2 is the way back, in `come`.
+ *
+ * This used to be guessed from the route's position in `webGetRoutes` — first is
+ * `come`, the rest `go`. The order means nothing: on 2026-12-22, 81 of the 138
+ * two-way lines listed type 1 first, so each of those showed the timetable of the
+ * opposite direction. Real departures agree with the type: X96 left Piraeus 0.7
+ * min from a `go` time and 9.3 from any `come`, and it is listed first.
+ */
+export function scheduleDirection(routeType: string | null | undefined): 'go' | 'come' {
+  return routeType === '2' ? 'come' : 'go';
+}
+
+/**
  * Parse schedule data into sorted HH:MM times and find next departure.
  *  direction: 'go' | 'come' — picks only the matching route direction.
  *  GO: sde_start1 from go entries (departure from terminus A)
