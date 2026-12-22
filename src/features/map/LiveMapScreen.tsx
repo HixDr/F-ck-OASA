@@ -33,15 +33,16 @@ import { useSettings } from '../settings/SettingsProvider';
 import { METRO_POLYLINES } from '../../data/metroPolylines';
 import { mapStyles as ms } from '../../theme/mapStyles';
 import {
-  buildLineGroups, describeApiError, getArrivalColor, isInRegion, simplifyPath, type LineGroup,
+  buildLineGroups, describeApiError, getArrivalColor, isInRegion, lineMapParams, simplifyPath, type LineGroup,
 } from './mapUtils';
 import StampModal from '../../components/StampModal';
 import ScheduleGrid from '../../components/ScheduleGrid';
 import UserLocationMarker from '../../components/UserLocationMarker';
 import Pressable from '../../ui/Pressable';
-import { MAP_SCREEN_CONTENT_STYLE, MapSurfaceSlot, useMapSurface } from '../../ui/MapHost';
+import { MAP_SCREEN_CONTENT_STYLE, MapSurfaceSlot, useMapSurface, type MapFrame } from '../../ui/MapHost';
 import MapControls, { type MapToggle } from '../../ui/MapControls';
-import StopSheet, { useStopSheetInset, type StopSheetLine } from '../../ui/StopSheet';
+import StopSheet, { useStopSheetInset, type StopSheetArrival, type StopSheetLine } from '../../ui/StopSheet';
+import TrackSheet from '../../ui/TrackSheet';
 import RefreshTimer from './components/RefreshTimer';
 import MapStatus from './components/MapStatus';
 import BusLayer, { type RawBus } from './components/BusLayer';
@@ -49,9 +50,12 @@ import StampLayer from './components/StampLayer';
 import { RouteStopMarker } from './components/StopMarkers';
 import { StopMarkerCaptureHost } from './components/StopMarkerImages';
 import { useMinuteTick, useScreenFocused, useVisibleRegion, useWalkingRoute } from './components/mapHooks';
-import { BusMarkerRenderer } from '../../components/BusMarkerSvg';
+import { useBusTrack } from './components/useBusTrack';
+import { fixAgeSec, followRegion, OLD_FIX_SEC } from './busTracking';
+import { BusMarkerRenderer, useBusMarkerImage } from '../../components/BusMarkerSvg';
 import { mapPerf } from '../../utils/mapPerf';
 import { bearingBetween } from '../../utils/geo';
+import { athensNowMin, parseSchedule, scheduleDirection, type LineSchedule } from '../../utils/scheduleUtils';
 import { s } from './LiveMapScreen.styles';
 import type { MapStamp } from '../../types';
 
@@ -62,12 +66,9 @@ const ROUTE_SIMPLIFY_M = 8;
  *  wider than any Athens line, so the default fitted view still shows them;
  *  it only kicks in when the user has zoomed past the point of usefulness. */
 const STOP_HIDE_DELTA = 0.25;
-/** Retries for the off-screen SVG → PNG capture before we give up and use the
- *  vector fallback marker. */
-const CAPTURE_MAX_ATTEMPTS = 8;
 
 const EMPTY_BUSES: RawBus[] = [];
-const EMPTY_TIMES: string[] = [];
+const NO_SCHEDULE: LineSchedule = { times: [], nextDeparture: null, nextIsTomorrow: false };
 const EMPTY_STOPS: StopWithBearing[] = [];
 const FIT_PADDING = { top: 60, right: 60, bottom: 60, left: 60 };
 
@@ -79,10 +80,17 @@ interface StopWithBearing extends ParsedStop { bearing: number }
 export default function LiveMapScreen() {
   useEffect(() => { mapPerf('line map screen mounted'); }, []);
   const router = useRouter();
-  const { lineCode, lineId, lineDescr } = useLocalSearchParams<{
+  /* The three after the line come from a stop — see `lineMapParams`. They only say
+     how the screen opens; after that its own state decides, until the alert pill
+     asks for its bus again, which `asked` marks. */
+  const { lineCode, lineId, lineDescr, routeCode, stopCode, vehicle, asked } = useLocalSearchParams<{
     lineCode: string;
     lineId: string;
     lineDescr: string;
+    routeCode?: string;
+    stopCode?: string;
+    vehicle?: string;
+    asked?: string;
   }>();
 
   // expo-router's native stack keeps pushed-behind screens mounted. Everything
@@ -92,7 +100,7 @@ export default function LiveMapScreen() {
 
   const { data: allRoutes, error: routesError, refetch: refetchRoutes } = useRoutes(lineCode);
   const { linesMap, linesReady } = useLinesMap();
-  const [activeRouteCode, setActiveRouteCode] = useState<string | undefined>(undefined);
+  const [activeRouteCode, setActiveRouteCode] = useState<string | undefined>(routeCode);
   const [fav, setFav] = useState(() => isFavorite(lineCode));
   const [showRouteMenu, setShowRouteMenu] = useState(false);
   const [showSchedule, setShowSchedule] = useState(() => getToggle('schedule', false));
@@ -106,6 +114,13 @@ export default function LiveMapScreen() {
      sheet below: the timetable query is gated on it and runs earlier. */
   const [selectedStop, setSelectedStop] = useState<ParsedStop | null>(null);
 
+  /** The bus being followed, and the stop it is being followed to. */
+  const [tracked, setTracked] = useState<{ vehicle: string; targetCode: string | null } | null>(
+    () => (vehicle ? { vehicle, targetCode: stopCode ?? null } : null),
+  );
+  /** The camera keeps up with it, until the user moves the map. */
+  const [following, setFollowing] = useState(true);
+
   // Stamp state
   const [stamps, setStamps] = useState<MapStamp[]>(() => getStamps());
   const [stampModal, setStampModal] = useState<{ lat: number; lng: number } | null>(null);
@@ -118,42 +133,18 @@ export default function LiveMapScreen() {
      the route and stop requests for the open. */
   const { data: scheduleData, isLoading: loadingSchedule } =
     useSchedule(lineCode, showSchedule || selectedStop != null);
-  // Pick schedule entries matching the active route direction (go vs come)
-  // GO: sde_start1 from go entries (departure from terminus A)
-  // COME: sde_start2 from come entries (departure from terminus B)
-  const scheduleTimes = useMemo(() => {
-    if (!scheduleData) return EMPTY_TIMES;
-    // Circular routes: come is empty, all entries live in go with sde_start1
-    const isCircular = (scheduleData.come ?? []).length === 0;
-    const routeIdx = allRoutes?.findIndex((r) => r.RouteCode === activeRouteCode) ?? -1;
-    // findIndex returns -1, which is not null — `?? 0` never caught it, so an
-    // unrecognised route silently displayed the opposite direction's timetable.
-    if (routeIdx < 0 && !isCircular) return EMPTY_TIMES;
-    // OASA convention: route[0] = come (B→A), route[1] = go (A→B)
-    const isGo = isCircular || routeIdx > 0;
-    const entries = isGo ? (scheduleData.go ?? []) : (scheduleData.come ?? []);
-    const times = new Set<string>();
-    for (const e of entries) {
-      const field = isGo ? e.sde_start1 : e.sde_start2;
-      const m = field?.match(/(\d{2}):(\d{2})/);
-      if (m) times.add(`${m[1]}:${m[2]}`);
-    }
-    return [...times].sort();
-  }, [scheduleData, activeRouteCode, allRoutes]);
-
-  const nextDeparture = useMemo(() => {
-    if (scheduleTimes.length === 0) return null;
-    const now = new Date();
-    const nowMin = now.getHours() * 60 + now.getMinutes();
-    for (const t of scheduleTimes) {
-      const [h, m] = t.split(':').map(Number);
-      if (h * 60 + m >= nowMin) return t;
-    }
-    return scheduleTimes[0];
+  const activeRouteType = allRoutes?.find((r) => r.RouteCode === activeRouteCode)?.RouteType;
+  /* The same parser the saved-stop cards use. This screen had its own copy, on the
+     phone's clock instead of Athens' and with no idea that the next departure can
+     be tomorrow's. */
+  const schedule = useMemo(() => {
+    if (!scheduleData || !activeRouteType) return NO_SCHEDULE;
+    return parseSchedule(scheduleData, scheduleDirection(activeRouteType), athensNowMin());
     // minuteTick: without it "Next: 14:05" stays on screen long after 14:05.
-  }, [scheduleTimes, minuteTick]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scheduleData, activeRouteType, minuteTick]);
 
-  // Auto-select first route
+  // Auto-select first route, unless the way in already named one
   useEffect(() => {
     if (allRoutes && allRoutes.length > 0 && !activeRouteCode) {
       setActiveRouteCode(allRoutes[0].RouteCode);
@@ -230,29 +221,9 @@ export default function LiveMapScreen() {
   /* ── Bus marker bitmap ─────────────────────────────────────── */
 
   const busSvgRef = useRef<any>(null);
-  const [busMarkerUri, setBusMarkerUri] = useState<string | null>(null);
-  useEffect(() => {
-    let cancelled = false;
-    let attempts = 0;
-    let timer: ReturnType<typeof setTimeout>;
-    const capture = () => {
-      if (cancelled) return;
-      const svg = busSvgRef.current;
-      if (svg && typeof svg.toDataURL === 'function') {
-        svg.toDataURL((base64: string) => {
-          if (!cancelled && base64) setBusMarkerUri('data:image/png;base64,' + base64);
-        });
-        return;
-      }
-      // The ref can still be null well past 100ms on a cold start or a low-end
-      // device. There used to be no retry, and every bus marker was gated on
-      // this URI — so a slow first frame meant no buses for the whole session.
-      // BusLayer falls back to a vector pin if we never succeed.
-      if (++attempts <= CAPTURE_MAX_ATTEMPTS) timer = setTimeout(capture, 100 * attempts);
-    };
-    timer = setTimeout(capture, 60);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [primaryColor]);
+  const trackedSvgRef = useRef<any>(null);
+  const busMarkerUri = useBusMarkerImage(busSvgRef, primaryColor);
+  const trackedMarkerUri = useBusMarkerImage(trackedSvgRef, primaryColor);
 
   /* ── Buses ─────────────────────────────────────────────────── */
 
@@ -270,7 +241,7 @@ export default function LiveMapScreen() {
       const lat = parseFloat(b.CS_LAT);
       const lng = parseFloat(b.CS_LNG);
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-      byId.set(b.VEH_NO, { id: b.VEH_NO, lat, lng });
+      byId.set(b.VEH_NO, { id: b.VEH_NO, lat, lng, seen: b.CS_DATE });
     }
     return byId.size > 0 ? [...byId.values()] : EMPTY_BUSES;
   }, [buses, activeRouteCode]);
@@ -313,6 +284,18 @@ export default function LiveMapScreen() {
 
   const busMarkers = parsedBuses.length > 0 ? parsedBuses : staleBuses;
   const busStale = staleBuses.length > 0 && parsedBuses.length === 0;
+
+  /* A bus whose tracker went quiet stays in the feed where it was last seen, and
+     the map drew it like any other. Keyed on the poll, not on the buses: an
+     unchanged answer is exactly how one gets old. */
+  const oldBusIds = useMemo(() => {
+    const old = new Set<string>();
+    for (const b of parsedBuses) {
+      const age = fixAgeSec(b.seen, busUpdatedAt);
+      if (age != null && age > OLD_FIX_SEC) old.add(b.id);
+    }
+    return old;
+  }, [parsedBuses, busUpdatedAt]);
 
   /* ── Stops & geometry ──────────────────────────────────────── */
 
@@ -399,7 +382,7 @@ export default function LiveMapScreen() {
       .slice(0, 5)
       .map((a) => {
         const min = Number(a.btime2);
-        return { min, color: getArrivalColor(min) };
+        return { min, color: getArrivalColor(min), vehicle: a.veh_code, routeCode: a.route_code };
       });
   }, [rawArrivals, lineRouteCodes]);
 
@@ -418,9 +401,20 @@ export default function LiveMapScreen() {
   const stopsByCodeRef = useRef(stopsByCode);
   stopsByCodeRef.current = stopsByCode;
 
+  const trackedRef = useRef(tracked);
+  trackedRef.current = tracked;
+  const selectedStopRef = useRef(selectedStop);
+  selectedStopRef.current = selectedStop;
+
   const onStopPress = useCallback((code: string) => {
     const st = stopsByCodeRef.current.get(code);
     if (!st) return;
+    // While a bus is followed, a stop on the map means "to here".
+    if (trackedRef.current) {
+      setTracked((t) => t && { ...t, targetCode: code });
+      setFollowing(true);
+      return;
+    }
     setSelectedStop(st);
     setShowAllLines(false);
   }, []);
@@ -429,6 +423,79 @@ export default function LiveMapScreen() {
     setSelectedStop(null);
     setShowAllLines(false);
   }, []);
+
+  // Opened from a stop with no bus on its way: show the stop itself.
+  const openedStop = useRef(false);
+  useEffect(() => {
+    if (openedStop.current || !stopCode || vehicle || parsedStops.length === 0) return;
+    openedStop.current = true;
+    const st = stopsByCode.get(stopCode);
+    if (st) setSelectedStop(st);
+  }, [stopCode, vehicle, parsedStops, stopsByCode]);
+
+  /* ── The bus being followed ────────────────────────────────── */
+
+  const track = useBusTrack({
+    vehicle: tracked?.vehicle ?? null,
+    routeCode: activeRouteCode,
+    targetCode: tracked?.targetCode ?? null,
+    stops: parsedStops,
+    geometry: routeGeometry,
+    buses: parsedBuses,
+    busesAt: busUpdatedAt,
+    active: focused,
+  });
+
+  const followBus = useCallback((id: string, targetCode: string | null) => {
+    setTracked({ vehicle: id, targetCode });
+    setFollowing(true);
+    setSelectedStop(null);
+    setShowAllLines(false);
+  }, []);
+
+  const answered = useRef(asked);
+  useEffect(() => {
+    if (asked === answered.current || !vehicle) return;
+    answered.current = asked;
+    setActiveRouteCode(routeCode);
+    followBus(vehicle, stopCode ?? null);
+  }, [asked, vehicle, routeCode, stopCode, followBus]);
+
+  // With a stop open, the bus tapped is the one being waited for there.
+  const onBusPress = useCallback(
+    (id: string) => followBus(id, selectedStopRef.current?.code ?? trackedRef.current?.targetCode ?? null),
+    [followBus],
+  );
+
+  const onPressArrival = useCallback((a: StopSheetArrival) => {
+    // The line's other direction can call at the same stop.
+    setActiveRouteCode(a.routeCode);
+    followBus(a.vehicle, selectedStopRef.current?.code ?? null);
+  }, [followBus]);
+
+  const onPickTarget = useCallback((code: string | null) => {
+    setTracked((t) => t && { ...t, targetCode: code });
+    setFollowing(true);
+  }, []);
+
+  const stopTracking = useCallback(() => setTracked(null), []);
+
+  const trackTarget = track.targetPassed ? null : track.target;
+  const trackAlert = useMemo(() => (
+    tracked && trackTarget && activeRouteCode
+      ? {
+          stopCode: trackTarget.code,
+          stopName: trackTarget.name,
+          lineId: lineId || null,
+          routeCodes: [activeRouteCode],
+          track: {
+            vehicle: tracked.vehicle, lineCode, lineDescr: lineDescr ?? '', routeCode: activeRouteCode,
+          },
+        }
+      : null
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- scalars, not the
+    // target object, which is new on every arrivals poll
+  ), [tracked, trackTarget?.code, trackTarget?.name, activeRouteCode, lineId, lineCode, lineDescr]);
 
   // Saved-stop state, mirrored so the bookmark icon can re-render on toggle.
   const [stopSaved, setStopSaved] = useState(false);
@@ -514,7 +581,7 @@ export default function LiveMapScreen() {
           lat={stop.lat}
           lng={stop.lng}
           bearing={stop.bearing}
-          selected={selectedStopCode === stop.code}
+          selected={stop.code === (tracked ? trackTarget?.code : selectedStopCode)}
           color={primaryColor}
           onPress={onStopPress}
         />
@@ -525,6 +592,10 @@ export default function LiveMapScreen() {
         buses={busMarkers}
         route={routeGeometry}
         imageUri={busMarkerUri}
+        trackedImageUri={trackedMarkerUri}
+        trackedId={tracked?.vehicle ?? null}
+        oldIds={oldBusIds}
+        onPress={onBusPress}
         color={primaryColor}
         durationMs={BUS_POLL_MS}
         stale={busStale}
@@ -544,6 +615,16 @@ export default function LiveMapScreen() {
     </>
   );
 
+  const sheetInset = useStopSheetInset(selectedStop != null || tracked != null);
+
+  const onMapMoveStart = useCallback((byUser: boolean) => {
+    onRegionChangeStart();
+    if (byUser) setFollowing(false);
+  }, [onRegionChangeStart]);
+
+  /** The map's size on screen, for framing the followed bus. */
+  const [mapSize, setMapSize] = useState<{ width: number; height: number } | null>(null);
+
   const { revealed, ready: mapReady, getMap, onFrame } = useMapSurface({
     label: 'line map',
     focused,
@@ -552,9 +633,14 @@ export default function LiveMapScreen() {
     // This screen's camera is 2D; a tilted basemap makes the route unreadable.
     pitchEnabled: false,
     onLongPress: onMapLongPress,
-    onRegionChangeStart,
+    onRegionChangeStart: onMapMoveStart,
     onRegionChangeComplete,
   });
+
+  const onSlotFrame = useCallback((frame: MapFrame) => {
+    onFrame(frame);
+    setMapSize({ width: frame.width, height: frame.height });
+  }, [onFrame]);
 
   // Fit map to route bounds — once per screen, on the first direction whose
   // stops actually arrive.
@@ -571,7 +657,7 @@ export default function LiveMapScreen() {
     // asynchronously (instantly from cache, seconds later from the network),
     // and latching on an empty list would lock out the only fit we get.
     if (!mapReady || !activeRouteCode || parsedStops.length < 2) return;
-    if (hasFitted.current) return;
+    if (hasFitted.current || tracked) return;
     /* Null unless this screen currently holds the surface. That guard is new and
        it is load-bearing: the map is shared now, so a blurred line map whose
        stops arrive late would otherwise reframe the camera out from under
@@ -588,12 +674,33 @@ export default function LiveMapScreen() {
     hasFitted.current = true;
     // activeRouteCode stays a dependency so a direction switched *before* the
     // first fit still gets one — that user has never been positioned at all.
-  }, [mapReady, activeRouteCode, parsedStops, getMap]);
+  }, [mapReady, activeRouteCode, parsedStops, getMap, tracked]);
+
+  /* Keep the followed bus, and the stop it is heading for, in view. After the
+     reveal, not when the map is ready: the host sets this screen's first camera in
+     between, and would undo it. */
+  const busLat = track.bus?.lat;
+  const busLng = track.bus?.lng;
+  const targetLat = trackTarget?.lat;
+  const targetLng = trackTarget?.lng;
+  useEffect(() => {
+    if (!following || !revealed || !mapSize || busLat == null || busLng == null) return;
+    const map = getMap();
+    if (!map) return;
+    const to = targetLat != null && targetLng != null ? { lat: targetLat, lng: targetLng } : null;
+    map.animateToRegion(
+      followRegion({ lat: busLat, lng: busLng }, to, { ...mapSize, covered: sheetInset }), 700,
+    );
+    // Closing the tracker must not send the camera off to fit the whole line.
+    hasFitted.current = true;
+  }, [following, revealed, mapSize, sheetInset, busLat, busLng, targetLat, targetLng, getMap]);
 
   const recenter = useCallback(() => {
     const loc = userLocationRef.current;
     const map = getMap();
     if (loc && map) {
+      // Looking at yourself is moving the map away from the bus.
+      setFollowing(false);
       map.animateToRegion({
         latitude: loc.lat, longitude: loc.lng,
         latitudeDelta: 0.01, longitudeDelta: 0.01,
@@ -604,18 +711,23 @@ export default function LiveMapScreen() {
   const selectRoute = useCallback((routeCode: string) => {
     setActiveRouteCode(routeCode);
     setShowRouteMenu(false);
+    setTracked(null);
     closeStop();
   }, [closeStop]);
 
   const toggleAllLines = useCallback(() => setShowAllLines((v) => !v), []);
 
   const openLine = useCallback((line: StopSheetLine) => {
-    const info = linesMap.get(line.lineCode);
-    router.push({ pathname: '/map/[lineCode]', params: {
-      lineCode: line.lineCode, lineId: line.lineId ?? '',
-      lineDescr: info?.LineDescrEng ?? info?.LineDescr ?? line.lineDescrEng,
-    }});
-  }, [linesMap, router]);
+    const group = stopLines?.find((l) => l.lineCode === line.lineCode);
+    if (!group || !selectedStopCode) return;
+    router.push({
+      pathname: '/map/[lineCode]',
+      params: lineMapParams(group, linesMap, {
+        stopCode: selectedStopCode,
+        bus: group.arrivals[0] ?? null,
+      }),
+    });
+  }, [stopLines, selectedStopCode, linesMap, router]);
 
   const toggles = useMemo<MapToggle[]>(() => [
     {
@@ -640,8 +752,6 @@ export default function LiveMapScreen() {
       onPress: () => { const n = !showStamps; setShowStamps(n); setToggle('stamps', n); },
     },
   ], [showSchedule, showMetro, showStamps]);
-
-  const sheetInset = useStopSheetInset(selectedStop != null);
 
   /* ── Header ────────────────────────────────────────────────── */
 
@@ -769,7 +879,7 @@ export default function LiveMapScreen() {
       {/* The hole the map shows through, exactly where this screen's own
           `<MapView>` used to be laid out. It reports its rectangle to the host;
           it draws nothing itself. */}
-      <MapSurfaceSlot style={ms.mapSlot} onFrame={onFrame} />
+      <MapSurfaceSlot style={ms.mapSlot} onFrame={onSlotFrame} />
 
       {/* Route direction dropdown */}
       {showRouteMenu && allRoutes && allRoutes.length > 1 && (
@@ -814,13 +924,37 @@ export default function LiveMapScreen() {
           onToggleSaved={toggleStopSaved}
           arrivals={arrivals}
           arrivalsLoading={arrivalsLoading}
-          nextDeparture={nextDeparture}
+          onPressArrival={onPressArrival}
+          nextDeparture={schedule.nextDeparture && schedule.nextIsTomorrow
+            ? `${schedule.nextDeparture} tomorrow` : schedule.nextDeparture}
           lines={stopLines}
           linesLoading={loadingStopLines}
           onPressLine={openLine}
           linesExpanded={showAllLines}
           onToggleLines={toggleAllLines}
           alert={alertTarget}
+        />
+      )}
+
+      {tracked && (
+        <TrackSheet
+          vehicle={tracked.vehicle}
+          lineId={lineId || null}
+          accentColor={primaryColor}
+          state={track.state}
+          online={isOnline}
+          stops={parsedStops}
+          next={track.next}
+          etas={track.etas}
+          target={track.target}
+          targetPassed={track.targetPassed}
+          ageSec={track.ageSec}
+          oldAfterSec={OLD_FIX_SEC}
+          following={following}
+          onFollow={() => setFollowing(true)}
+          onPickStop={onPickTarget}
+          alert={trackAlert}
+          onClose={stopTracking}
         />
       )}
 
@@ -838,8 +972,12 @@ export default function LiveMapScreen() {
           </View>
           {loadingSchedule ? (
             <ActivityIndicator size="small" color={colors.primaryLight} style={{ marginTop: 4 }} />
-          ) : scheduleTimes.length > 0 ? (
-            <ScheduleGrid times={scheduleTimes} nextDeparture={nextDeparture} accentColor={primaryColor} />
+          ) : schedule.times.length > 0 ? (
+            <ScheduleGrid
+              times={schedule.times}
+              nextDeparture={schedule.nextIsTomorrow ? null : schedule.nextDeparture}
+              accentColor={primaryColor}
+            />
           ) : (
             <Text style={ms.arrivalEmpty}>No schedule available</Text>
           )}
@@ -868,8 +1006,9 @@ export default function LiveMapScreen() {
         }}
       />
 
-      {/* Hidden SVG renderer for bus marker image capture */}
+      {/* Hidden SVG renderers for bus marker image capture */}
       <BusMarkerRenderer color={primaryColor} svgRef={busSvgRef} />
+      <BusMarkerRenderer color={primaryColor} tracked svgRef={trackedSvgRef} />
 
       {/* Same idea for the stop markers, and a sibling of the map for the same
           reason: a hidden view inside <MapView> is dropped by addFeature, never

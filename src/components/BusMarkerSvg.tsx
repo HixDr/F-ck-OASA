@@ -5,7 +5,7 @@
  * bypass Android's custom view size constraints.
  */
 
-import React, { memo } from 'react';
+import React, { memo, useEffect, useState } from 'react';
 import { View, StyleSheet } from 'react-native';
 import Svg, { Circle, Path, G } from 'react-native-svg';
 
@@ -31,9 +31,12 @@ export const BUS_MARKER_ANCHOR_Y = 60 / 64;
 /** Hidden SVG renderer — mount this once in the map screen. */
 export const BusMarkerRenderer = memo(function BusMarkerRenderer({
   color,
+  tracked = false,
   svgRef,
 }: {
   color: string;
+  /** The bus being followed: white pin, coloured disc — the others' negative. */
+  tracked?: boolean;
   svgRef: React.RefObject<any>;
 }) {
   return (
@@ -46,15 +49,51 @@ export const BusMarkerRenderer = memo(function BusMarkerRenderer({
       >
         {/* Dark outline for contrast against same-color polyline */}
         <Path d={PIN_PATH} fill="#000000" stroke="#000000" strokeWidth={3} />
-        <Path d={PIN_PATH} fill={color} />
-        <Circle cx={24} cy={22} r={14.5} fill="#FFFFFF" />
+        <Path d={PIN_PATH} fill={tracked ? '#FFFFFF' : color} />
+        <Circle cx={24} cy={22} r={14.5} fill={tracked ? color : '#FFFFFF'} />
         <G transform="translate(14.5, 12.5) scale(0.79)">
-          <Path d={BUS_PATH} fill={color} />
+          <Path d={BUS_PATH} fill={tracked ? '#FFFFFF' : color} />
         </G>
       </Svg>
     </View>
   );
 });
+
+/** Retries for the off-screen SVG → PNG capture before the vector fallback. */
+const CAPTURE_MAX_ATTEMPTS = 8;
+
+/**
+ * The pin as a PNG data URI, or null until it has been drawn.
+ *
+ * The ref can still be null well past 100ms on a cold start or a low-end device,
+ * so this retries: without that a slow first frame meant no bus markers for the
+ * whole session. `BusLayer` falls back to a vector pin if it never succeeds.
+ */
+export function useBusMarkerImage(
+  svgRef: React.RefObject<any>,
+  color: string,
+): string | null {
+  const [uri, setUri] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const capture = () => {
+      if (cancelled) return;
+      const svg = svgRef.current;
+      if (svg && typeof svg.toDataURL === 'function') {
+        svg.toDataURL((base64: string) => {
+          if (!cancelled && base64) setUri('data:image/png;base64,' + base64);
+        });
+        return;
+      }
+      if (++attempts <= CAPTURE_MAX_ATTEMPTS) timer = setTimeout(capture, 100 * attempts);
+    };
+    timer = setTimeout(capture, 60);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [svgRef, color]);
+  return uri;
+}
 
 const styles = StyleSheet.create({
   hidden: {

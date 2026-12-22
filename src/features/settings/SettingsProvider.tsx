@@ -11,16 +11,6 @@ import { getSetting, setSetting } from '../../services/storage';
 export const DEFAULT_PRIMARY = '#7B2CBF';
 export const DEFAULT_ICON = 'cat'; // 'cat' | 'pin'
 
-export const COLOR_PRESETS = [
-  { label: 'Purple', hex: '#7B2CBF' },
-  { label: 'Blue', hex: '#2563EB' },
-  { label: 'Teal', hex: '#0D9488' },
-  { label: 'Green', hex: '#16A34A' },
-  { label: 'Red', hex: '#DC2626' },
-  { label: 'Orange', hex: '#EA580C' },
-  { label: 'Pink', hex: '#DB2777' },
-] as const;
-
 /* ── Context ─────────────────────────────────────────────────── */
 
 interface SettingsContextValue {

@@ -16,6 +16,7 @@ export interface OasaRoute {
   LineCode: string;
   RouteDescr: string;
   RouteDescrEng: string;
+  /** '1' runs the way the line's name reads, '2' is the way back. */
   RouteType: string;
   RouteDistance: string;
 }
@@ -62,35 +63,6 @@ export interface OasaBusLocation {
 
 export interface OasaNearbyStop extends OasaStop {
   distance: string;
-}
-
-/* ── MasterLine Info (from webGetLinesWithMLInfo) ────────────── */
-
-export interface OasaMLInfo {
-  ml_code: string;
-  sdc_code: string;
-  line_code: string;
-  line_id: string;
-  line_descr: string;
-  line_descr_eng: string;
-  mld_master: string;
-}
-
-/* ── Schedule (from getSchedLines) ───────────────────────────── */
-
-export interface OasaSchedEntry {
-  line_id: string;
-  sde_start1: string;   // "1900-01-01 HH:MM:SS"
-  sde_end1: string | null;
-  sde_line1: string;
-  sde_sort: string;
-  line_descr: string;
-  line_descr_eng: string;
-}
-
-export interface OasaSchedLines {
-  come: OasaSchedEntry[];
-  go: OasaSchedEntry[];
 }
 
 /* ── Daily Schedule (from getDailySchedule) ──────────────────── */

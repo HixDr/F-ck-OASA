@@ -79,22 +79,17 @@ import { Ionicons } from '@expo/vector-icons';
 import { colors, fontScaleCap, onAccent, radius } from '../theme';
 import Pressable from '../ui/Pressable';
 import { SkeletonBox } from '../ui/Skeleton';
-import { getRoutes, getDailySchedule, isUsableSchedule } from '../services/api';
-import {
-  updateFavoriteStop,
-  getCachedSchedule,
-  getCachedScheduleAnyDay,
-  setCachedSchedule,
-  getCachedRoutes,
-  setCachedRoutes,
-} from '../services/storage';
-import { useArrivals, useRoutesForStop, arrivalsOrigin, ARRIVALS_POLL_MS } from '../hooks';
+import { updateFavoriteStop } from '../services/storage';
+import { useArrivals, useRoutesForStop, useSchedules, arrivalsOrigin, ARRIVALS_POLL_MS } from '../hooks';
 import { useLinesMap, useCatalogueHeal } from '../hooks/useLinesMap';
 import { useNetworkStatus } from '../services/network';
 import {
   buildLineGroups,
   enrichWithDirectionHints,
   getArrivalColor,
+  lineMapParams,
+  nextArrival,
+  type LineArrival,
   type LineGroup,
 } from '../features/map/mapUtils';
 import {
@@ -104,7 +99,7 @@ import {
   type AlertConfig,
 } from '../services/notifications';
 import { hapticSuccess, hapticError } from '../services/haptics';
-import { parseSchedule, athensNowMin, athensServiceDay, type LineSchedule } from '../utils/scheduleUtils';
+import { parseSchedule, scheduleDirection, athensNowMin, athensServiceDay, type LineSchedule } from '../utils/scheduleUtils';
 import StopControlsSheet, { type StopSheetMode } from './StopControlsSheet';
 import AlertPickerModal from './AlertPickerModal';
 import { s } from './FavoriteStopCard.styles';
@@ -112,7 +107,7 @@ import { s } from './FavoriteStopCard.styles';
    geometry at runtime — the tier is a number of dp turned into a word, and the
    one place that translation is allowed to live is `tierFor`. */
 import type { CardTier } from '../features/home/layout';
-import type { FavoriteStop, OasaDailySchedule } from '../types';
+import type { FavoriteStop } from '../types';
 
 /** How often derived-from-clock values (next departure, arrival decay) are
  *  recomputed. Minute-resolution data does not need a per-second tick. */
@@ -125,12 +120,6 @@ const SKELETON_WIDTHS = ['62%', '48%', '55%'] as const;
 
 const EMPTY_LABELS: ReadonlyMap<string, string> = new Map();
 const EMPTY_SCHEDULES: ReadonlyMap<string, LineSchedule> = new Map();
-const EMPTY_RAW_SCHEDULES: ReadonlyMap<string, RawSchedule> = new Map();
-
-interface RawSchedule {
-  data: OasaDailySchedule;
-  direction: 'go' | 'come';
-}
 
 interface Props {
   stop: FavoriteStop;
@@ -221,6 +210,8 @@ function spokenArrival(
 interface DecayedLine {
   line: LineGroup;
   minutes: number | null;
+  /** The bus `minutes` belongs to. */
+  bus: LineArrival | null;
 }
 
 /**
@@ -549,7 +540,7 @@ function FavoriteStopCard({
   canMoveDown,
 }: Props) {
   const router = useRouter();
-  const { linesMap, linesReady, linesLoading, linesError, refetchLines } = useLinesMap();
+  const { linesMap, linesReady, linesError, refetchLines } = useLinesMap();
   const isOnline = useNetworkStatus();
 
   const routesQuery = useRoutesForStop(stop.stopCode);
@@ -596,7 +587,6 @@ function FavoriteStopCard({
   }, [active]);
 
   const [labels, setLabels] = useState<ReadonlyMap<string, string>>(EMPTY_LABELS);
-  const [rawSchedules, setRawSchedules] = useState<ReadonlyMap<string, RawSchedule>>(EMPTY_RAW_SCHEDULES);
   const [visibleSet, setVisibleSet] = useState<Set<string> | null>(() =>
     stop.visibleLines ? new Set(stop.visibleLines) : null,
   );
@@ -640,56 +630,14 @@ function FavoriteStopCard({
     return () => { cancelled = true; };
   }, [linesKey, stop.stopCode]);
 
-  /* Timetables — fetched once per set of lines and service day, cache first.
-     The day is a dependency so a card left open past the rollover picks up
-     the new day's timetable instead of keeping yesterday's. */
+  /* Timetables. The day is part of the key so a card left open past the rollover
+     picks up the new day's timetable instead of keeping yesterday's. */
   const serviceDay = athensServiceDay(nowMs);
-  useEffect(() => {
-    if (!linesKey) return;
-    let cancelled = false;
-    const ctrl = new AbortController();
-    (async () => {
-      const next = new Map<string, RawSchedule>();
-      await Promise.allSettled(
-        groupsRef.current.map(async (line) => {
-          // Direction: our route's position in the line's route list decides
-          // whether the "go" or "come" column of the timetable applies.
-          let direction: 'go' | 'come' = 'go';
-          let lineRoutes = await getCachedRoutes(line.lineCode).catch(() => null);
-          if (!lineRoutes?.length) {
-            try {
-              lineRoutes = await getRoutes(line.lineCode, { signal: ctrl.signal });
-              if (lineRoutes?.length) setCachedRoutes(line.lineCode, lineRoutes);
-            } catch {
-              lineRoutes = null;
-            }
-          }
-          if (lineRoutes?.length) {
-            const idx = lineRoutes.findIndex((r) => r.RouteCode === line.routeCode);
-            direction = idx <= 0 ? 'come' : 'go';
-          }
-
-          let data = await getCachedSchedule(line.lineCode).catch(() => null);
-          if (!isUsableSchedule(data)) {
-            try {
-              const fresh = await getDailySchedule(line.lineCode, { signal: ctrl.signal });
-              if (isUsableSchedule(fresh)) {
-                data = fresh;
-                setCachedSchedule(line.lineCode, fresh);
-              }
-            } catch {
-              // Offline: another day's copy beats nothing. No copy at all and
-              // the row just omits the timetable.
-              data = await getCachedScheduleAnyDay(line.lineCode).catch(() => null);
-            }
-          }
-          if (isUsableSchedule(data)) next.set(line.lineCode, { data: data!, direction });
-        }),
-      );
-      if (!cancelled) setRawSchedules(next);
-    })();
-    return () => { cancelled = true; ctrl.abort(); };
-  }, [linesKey, serviceDay]);
+  const lineCodes = useMemo(
+    () => (linesKey ? linesKey.split('|').map((k) => k.split(':')[0]) : []),
+    [linesKey],
+  );
+  const rawSchedules = useSchedules(lineCodes, serviceDay);
 
   /* Next departure is a function of the clock, so it is derived here rather
      than frozen into state when the timetable was fetched. */
@@ -697,11 +645,14 @@ function FavoriteStopCard({
     if (rawSchedules.size === 0) return EMPTY_SCHEDULES;
     const nowMin = athensNowMin(new Date(nowMs));
     const m = new Map<string, LineSchedule>();
-    rawSchedules.forEach((raw, lineCode) => {
-      m.set(lineCode, parseSchedule(raw.data, raw.direction, nowMin));
-    });
+    for (const line of allLineGroups ?? []) {
+      const data = rawSchedules.get(line.lineCode);
+      if (data) m.set(line.lineCode, parseSchedule(data, scheduleDirection(line.routeType), nowMin));
+    }
     return m;
-  }, [rawSchedules, nowMs]);
+    // `linesKey` stands in for `allLineGroups`, which the poll rebuilds.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawSchedules, linesKey, nowMs]);
 
   const displayLines = useMemo(() => {
     if (!allLineGroups) return null;
@@ -769,11 +720,19 @@ function FavoriteStopCard({
          within half an hour. Dropping to "—" hands the row back to the
          timetable, which is the only thing that still knows anything. Mirrors
          the rule `useArrivals` applies when it serves a stop from disk, so the
-         two never disagree. */
-      const remaining = line.nextMin == null ? null : line.nextMin - decayMin;
-      return { line, minutes: remaining != null && remaining >= 0 ? remaining : null };
+         two never disagree.
+
+         The bus behind it takes its place. Only the soonest used to be kept, so
+         offline a line with buses at 2, 10 and 27 minutes went to "—" after
+         three of them, with the other two still on their way. */
+      const bus = nextArrival(line.arrivals, decayMin);
+      return { line, minutes: bus?.min ?? null, bus };
     });
   }, [displayLines, decayMin]);
+
+  // For the press handler, which must stay stable across polls.
+  const decayedRef = useRef(decayed);
+  useEffect(() => { decayedRef.current = decayed; });
 
   /**
    * The buses this card actually shows, and the order it shows them in. Those
@@ -837,6 +796,7 @@ function FavoriteStopCard({
     () => (allLineGroups ?? []).map((l) => ({
       lineCode: l.lineCode,
       lineId: l.lineId,
+      routeCode: l.routeCode,
       label: labels.get(l.lineCode) ?? l.lineDescrEng,
     })),
     [allLineGroups, labels],
@@ -845,20 +805,13 @@ function FavoriteStopCard({
   /* ── Handlers ──────────────────────────────────────────────── */
 
   const handleLinePress = useCallback((lineCode: string) => {
-    const line = groupsRef.current.find((l) => l.lineCode === lineCode);
-    if (!line) return;
-    const info = linesMap.get(lineCode);
+    const row = decayedRef.current?.find((d) => d.line.lineCode === lineCode);
+    if (!row) return;
     router.push({
       pathname: '/map/[lineCode]',
-      params: {
-        lineCode,
-        // Route params are strings; an unnamed line crosses as '' and
-        // `lineBadge` reads that back as "no name".
-        lineId: line.lineId ?? '',
-        lineDescr: info?.LineDescrEng ?? info?.LineDescr ?? line.lineDescrEng,
-      },
+      params: lineMapParams(row.line, linesMap, { stopCode: stop.stopCode, bus: row.bus }),
     });
-  }, [linesMap, router]);
+  }, [linesMap, router, stop.stopCode]);
 
   /* One way in to every sheet, so the mode and the line it applies to are always
      set together. `openSchedule` exists because a row's pill hands over only a
@@ -884,7 +837,7 @@ function FavoriteStopCard({
   const handleAlertToggle = useCallback((lineCode: string) => {
     const line = groupsRef.current.find((l) => l.lineCode === lineCode);
     if (!line) return;
-    if (alertHere && alertHere.lineId === line.lineId) {
+    if (alertHere?.routeCodes.includes(line.routeCode)) {
       stopAlertWatch();
       return;
     }
@@ -999,7 +952,9 @@ function FavoriteStopCard({
   const compact = tier === 'compact';
   const hasLines = !!allLineGroups && allLineGroups.length > 0;
   const failed = (linesError || routesQuery.isError) && !hasLines;
-  const loading = !failed && !allLineGroups && (linesLoading || routesQuery.isLoading);
+  /* Not `isLoading`: a query whose retry is parked offline is neither loading nor
+     failed, and the card then claimed "No lines serve this stop". */
+  const loading = !failed && !allLineGroups;
   /* Two buses across, i.e. a two-column card. The only thing `span` decides. */
   const pair = span === 2;
   /* How many grey shapes the cold start draws. The cap, because that is how many
@@ -1022,7 +977,7 @@ function FavoriteStopCard({
   const orphanAlert =
     tier === 'detailed'
     && alertHere
-    && !(displayLines ?? []).some((l) => l.lineId === alertHere.lineId)
+    && !(displayLines ?? []).some((l) => alertHere.routeCodes.includes(l.routeCode))
       ? alertHere
       : null;
 
@@ -1095,7 +1050,7 @@ function FavoriteStopCard({
           nextDeparture={sched?.nextDeparture ?? null}
           nextIsTomorrow={!!sched?.nextIsTomorrow}
           hasTimetable={!!sched && sched.times.length > 0}
-          alertActive={!!alertHere && alertHere.lineId === line.lineId}
+          alertActive={!!alertHere?.routeCodes.includes(line.routeCode)}
           primaryColor={primaryColor}
           onPress={handleLinePress}
           onOpenSchedule={openSchedule}
@@ -1292,12 +1247,12 @@ function FavoriteStopCard({
              remove button stays at every span, because a stop that could only be
              deleted after being resized would be a size that traps data. */
           <>
-            {tier === 'detailed' && (
+            {tier === 'detailed' && onMoveUp && onMoveDown && (
               <>
                 <Pressable
                   style={s.headerBtn}
                   disabled={!canMoveUp}
-                  onPress={() => onMoveUp?.(stop)}
+                  onPress={() => onMoveUp(stop)}
                   accessibilityRole="button"
                   accessibilityLabel={`Move ${stop.stopName} up`}
                   accessibilityState={{ disabled: !canMoveUp }}
@@ -1307,7 +1262,7 @@ function FavoriteStopCard({
                 <Pressable
                   style={s.headerBtn}
                   disabled={!canMoveDown}
-                  onPress={() => onMoveDown?.(stop)}
+                  onPress={() => onMoveDown(stop)}
                   accessibilityRole="button"
                   accessibilityLabel={`Move ${stop.stopName} down`}
                   accessibilityState={{ disabled: !canMoveDown }}
@@ -1417,7 +1372,7 @@ function FavoriteStopCard({
 
       {/* Both panels that used to grow the card, now one sheet. It renders
           nothing while `sheet` is null, so it costs a closed card nothing but the
-          props it is handed. `visibleLines` and `alertLineId` are the same values
+          props it is handed. `visibleLines` and `alertRouteCodes` are the same values
           the rows above read, so the sheet cannot show a different answer than
           the card behind it. */}
       <StopControlsSheet
@@ -1428,7 +1383,7 @@ function FavoriteStopCard({
         schedules={schedules}
         initialLine={sheetLine}
         visibleLines={visibleSet}
-        alertLineId={alertHere?.lineId ?? null}
+        alertRouteCodes={alertHere?.routeCodes ?? null}
         onToggleLine={toggleLineVisibility}
         onPickAlarm={handlePickAlarm}
         onClose={closeSheet}

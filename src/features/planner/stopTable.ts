@@ -9,12 +9,9 @@
  */
 
 import type { OasaBulkStop } from '../../types';
-import { haversineM, lngScaleAt } from '../../utils/geo';
+import { haversineM, lngScaleAt, M_PER_DEG_LAT } from '../../utils/geo';
 import { CANDIDATE_RADIUS_M } from './constants';
 import type { StopCandidate } from './types';
-
-/** Metres per degree of latitude. Good to ~0.1% anywhere in Attica. */
-const M_PER_DEG_LAT = 111_320;
 
 export interface StopTable {
   codes: string[];

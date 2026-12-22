@@ -9,7 +9,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Stack, usePathname } from 'expo-router';
+import { Stack, usePathname, useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import {
   Animated,
@@ -34,6 +34,7 @@ import { setupNetworkListener, useNetworkStatus } from '../src/services/network'
 import { setupAppState } from '../src/services/appState';
 import { checkForUpdate, cancelUpdateDownload, type UpdateProgress } from '../src/services/updater';
 import { subscribeAlertConfig, stopAlertWatch, type AlertConfig } from '../src/services/notifications';
+import { lineBadge, spokenLine } from '../src/utils/lineLabels';
 import { SettingsProvider } from '../src/features/settings/SettingsProvider';
 
 const queryClient = new QueryClient({
@@ -198,6 +199,7 @@ function useSettledOffline(): boolean {
 function AlertPill() {
   const [alert, setAlert] = useState<AlertConfig | null>(null);
   const insets = useSafeAreaInsets();
+  const router = useRouter();
   const pathname = usePathname();
   const isMap = pathname.startsWith('/map');
   const [deferredIsMap, setDeferredIsMap] = useState(isMap);
@@ -212,6 +214,20 @@ function AlertPill() {
 
   if (!alert) return null;
 
+  const { track } = alert;
+  const openTracked = track && (() => {
+    const bus = { routeCode: track.routeCode, stopCode: alert.stopCode, vehicle: track.vehicle };
+    if (pathname === `/map/${track.lineCode}`) {
+      // That line's map is already on screen, maybe on another bus or on none.
+      router.setParams({ ...bus, asked: String(Date.now()) });
+      return;
+    }
+    router.push({
+      pathname: '/map/[lineCode]',
+      params: { lineCode: track.lineCode, lineId: alert.lineId ?? '', lineDescr: track.lineDescr, ...bus },
+    });
+  });
+
   const posStyle = deferredIsMap
     ? { top: insets.top + spacing.xl + spacing.lg + spacing.xs, left: spacing.sm }
     : { top: insets.top + 19, right: spacing.xl + spacing.md };
@@ -219,16 +235,23 @@ function AlertPill() {
   return (
     <View
       style={[ls.alertPill, posStyle]}
-      // The visible text is deliberately terse — `040 ≤5'`. Left to itself a
-      // screen reader reads the apostrophe as "feet", so the accessible name
-      // spells the whole thing out instead.
-      accessible
-      accessibilityLabel={`Alert active: line ${alert.lineId} at ${alert.thresholdMin} minutes or less`}
     >
-      <Text style={ls.alertPillIcon} importantForAccessibility="no">🔔</Text>
-      <View style={ls.alertPillContent}>
-        <Text style={ls.alertPillLine} numberOfLines={1}>{alert.lineId} ≤{alert.thresholdMin}'</Text>
-      </View>
+      {/* Two buttons side by side, so the pill itself is not one accessible
+          element: that hid the close button from a screen reader. */}
+      <TouchableOpacity
+        style={ls.alertPillContent}
+        onPress={openTracked}
+        disabled={!openTracked}
+        hitSlop={8}
+        accessibilityRole={openTracked ? 'button' : 'text'}
+        /* The visible text is deliberately terse — `040 ≤5'`. Left to itself a
+           screen reader reads the apostrophe as "feet". */
+        accessibilityLabel={`Alert active: ${spokenLine(alert.lineId)} at ${alert.thresholdMin} minutes or less`}
+        accessibilityHint={openTracked ? 'Shows the bus on the map' : undefined}
+      >
+        <Text style={ls.alertPillIcon}>🔔</Text>
+        <Text style={ls.alertPillLine} numberOfLines={1}>{lineBadge(alert.lineId)} ≤{alert.thresholdMin}'</Text>
+      </TouchableOpacity>
       <TouchableOpacity
         // `stopAlertWatch` is async; the bare call site produced an unhandled
         // rejection whenever teardown failed (killing a foreground service can).
@@ -314,7 +337,7 @@ const ls = StyleSheet.create({
     elevation: 6,
   },
   alertPillIcon: { fontSize: 14 },
-  alertPillContent: { },
+  alertPillContent: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
   alertPillLine: {
     color: '#000',
     fontSize: font.size.xs,

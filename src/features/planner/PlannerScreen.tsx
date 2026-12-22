@@ -29,14 +29,15 @@ import { colors, onAccent, spacing } from '../../theme';
 import { mapStyles as ms } from '../../theme/mapStyles';
 import Pressable from '../../ui/Pressable';
 import { MAP_SCREEN_CONTENT_STYLE, MapSurfaceSlot, useMapSurface } from '../../ui/MapHost';
-import BottomSheet, { type BottomSheetHandle } from '../../ui/BottomSheet';
+import BottomSheet, { sheetHeight, type BottomSheetHandle } from '../../ui/BottomSheet';
 import { SkeletonTripCard } from '../../ui/Skeleton';
 import { useSettings } from '../settings/SettingsProvider';
 import { useLinesMap } from '../../hooks/useLinesMap';
 import { useInitialRegion } from '../../hooks/useInitialRegion';
 import { isOfflineDataDownloaded, getCachedStops, getStamps } from '../../services/storage';
 import { getLocation, subscribe as subscribeLocation } from '../../services/location';
-import { getArrivalColor } from '../map/mapUtils';
+import { onAppActiveChange } from '../../services/appState';
+import { getArrivalColor, lineMapParams } from '../map/mapUtils';
 import { useScreenFocused } from '../map/components/mapHooks';
 import { getWalkingRoute } from '../../services/api';
 import { haversineM } from '../../utils/geo';
@@ -67,6 +68,9 @@ const SNAP_POINTS = [0.28, 0.55, 0.85];
 /** Index into SNAP_POINTS. */
 const PEEK_SNAP = 0;
 const RESULTS_SNAP = 1;
+
+/** Live times older than this are worth asking for again when the user returns. */
+const RESULTS_STALE_MS = 2 * 60_000;
 
 /** How many placeholders stand in for the answer while the search runs. Three
  *  is what a typical plan returns, so the panel barely moves when they land. */
@@ -265,6 +269,9 @@ export default function PlannerScreen() {
   const [cancelled, setCancelled] = useState(false);
   /** Bumped by the retry button to re-run the search effect. */
   const [retryTick, setRetryTick] = useState(0);
+  const replan = useCallback(() => setRetryTick((n) => n + 1), []);
+  /** When the results on screen were worked out. */
+  const [plannedAt, setPlannedAt] = useState<number | null>(null);
 
   // Route highlight
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -289,9 +296,9 @@ export default function PlannerScreen() {
       top: 0,
       left: 0,
       right: 0,
-      bottom: Math.round(SNAP_POINTS[PEEK_SNAP] * Math.max(1, winH - insets.top)),
+      bottom: sheetHeight(SNAP_POINTS[PEEK_SNAP], winH, { top: insets.top, bottom: insets.bottom }),
     }),
-    [winH, insets.top],
+    [winH, insets.top, insets.bottom],
   );
 
   // Set origin to GPS on first fix
@@ -352,6 +359,7 @@ export default function PlannerScreen() {
 
       setPhase('preparing');
       setResults(null);
+      setPlannedAt(null);
       setNoneReason(null);
       setTooClose(null);
       setError(null);
@@ -374,6 +382,7 @@ export default function PlannerScreen() {
             setResults(null);
           } else {
             setResults(outcome.trips);
+            setPlannedAt(Date.now());
           }
         })
         .catch((err: unknown) => {
@@ -393,6 +402,17 @@ export default function PlannerScreen() {
       if (computeTimer.current) clearTimeout(computeTimer.current);
     };
   }, [origin, destination, linesMap, offlineReady, clearHighlight, retryTick]);
+
+  /* "3 min" is only true for a moment. The list kept saying it for as long as the
+     screen lived, so coming back to it asks again. */
+  useEffect(() => {
+    if (!focused || plannedAt == null) return;
+    const refresh = () => {
+      if (Date.now() - plannedAt > RESULTS_STALE_MS) replan();
+    };
+    refresh();
+    return onAppActiveChange((active) => { if (active) refresh(); });
+  }, [focused, plannedAt, replan]);
 
   // Abort any in-flight work on unmount.
   useEffect(() => () => {
@@ -707,15 +727,9 @@ export default function PlannerScreen() {
 
   const onResultNavigate = useCallback((trip: TripOption) => {
     const leg = trip.legs[0];
-    const info = linesMap.get(leg.lineCode);
     router.push({
       pathname: '/map/[lineCode]',
-      params: {
-        lineCode: leg.lineCode,
-        // Route params are strings; an unnamed line crosses as ''.
-        lineId: leg.lineId ?? '',
-        lineDescr: info?.LineDescrEng ?? info?.LineDescr ?? leg.lineDescr,
-      },
+      params: lineMapParams({ ...leg, lineDescrEng: leg.lineDescr }, linesMap),
     });
   }, [linesMap, router]);
 
@@ -803,7 +817,7 @@ export default function PlannerScreen() {
       return (
         <ScrollView
           style={s.resultScroll}
-          contentContainerStyle={s.resultScrollContent}
+          contentContainerStyle={{ paddingBottom: spacing.xl + insets.bottom }}
           showsVerticalScrollIndicator={false}
         >
           {renderPhaseRow('preparing')}
@@ -863,11 +877,26 @@ export default function PlannerScreen() {
     return (
       <ScrollView
         style={s.resultScroll}
-        contentContainerStyle={s.resultScrollContent}
+        contentContainerStyle={{ paddingBottom: spacing.xl + insets.bottom }}
         showsVerticalScrollIndicator={false}
       >
         {/* Partial results are on screen and the live tier is still landing. */}
         {loading && renderPhaseRow('live')}
+        {!loading && plannedAt != null && (
+          <View style={s.phaseRow}>
+            <Text style={[s.loadingText, s.grow, num]}>
+              Times from {new Date(plannedAt).toTimeString().slice(0, 5)}
+            </Text>
+            <Pressable
+              style={s.cancelInline}
+              onPress={replan}
+              accessibilityRole="button"
+              accessibilityLabel="Refresh these trips"
+            >
+              <Text style={s.cancelBtnText}>Refresh</Text>
+            </Pressable>
+          </View>
+        )}
         {results.map((trip, i) => renderCard(trip, i))}
       </ScrollView>
     );

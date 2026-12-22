@@ -8,7 +8,7 @@ import {
   ApiEmptyError, ApiParseError, ApiShapeError, ApiTimeoutError, ApiError, getStops,
 } from '../../services/api';
 import { getCachedStops } from '../../services/storage';
-import { lngScaleAt } from '../../utils/geo';
+import { lngScaleAt, M_PER_DEG_LAT } from '../../utils/geo';
 
 /**
  * Turn a thrown API error into something worth showing on a map.
@@ -33,9 +33,6 @@ export function getArrivalColor(minutes: number): string {
 }
 
 /* ── Geometry helpers for the map layer ──────────────────────── */
-
-/** Metres per degree of latitude — near enough constant over one city. */
-const M_PER_DEG_LAT = 111_320;
 
 export interface PointLL { lat: number; lng: number }
 
@@ -139,6 +136,14 @@ export function coarseGrid(lat: number, lng: number, cellM = 500): { lat: number
   return { lat: gLat, lng: Math.round(lng / lngStep) * lngStep };
 }
 
+/** One reported bus on a line at a stop. */
+export interface LineArrival {
+  min: number;
+  /** The vehicle's number — the same id `getBusLocation` puts on the map. */
+  vehicle: string;
+  routeCode: string;
+}
+
 export interface LineGroup {
   lineCode: string;
   /** The number on the front of the bus, or null when the catalogue does not
@@ -146,8 +151,13 @@ export interface LineGroup {
   lineId: string | null;
   lineDescrEng: string;
   nextMin: number | null;
+  /** Every reported bus, soonest first. Not only the next one: offline nothing
+   *  replaces it once it has gone, and the one behind it is already known. */
+  arrivals: LineArrival[];
   color: string;
   routeCode: string;
+  /** `RouteType` of `routeCode` — see `scheduleDirection`. */
+  routeType: string;
 }
 
 /**
@@ -161,21 +171,22 @@ export interface LineGroup {
  */
 export function buildLineGroups(
   routes: OasaRoute[],
-  arrivals: Array<{ route_code: string; btime2: string }>,
+  arrivals: Array<{ route_code: string; veh_code: string; btime2: string }>,
   linesMap: Map<string, OasaLine>,
 ): { lines: LineGroup[]; routeToLine: Map<string, string>; unresolved: string[] } {
   const routeToLine = new Map<string, string>();
   routes.forEach((r) => routeToLine.set(r.RouteCode, r.LineCode));
 
-  const lineMinMap = new Map<string, number>();
+  const byLine = new Map<string, LineArrival[]>();
   (arrivals ?? []).forEach((a) => {
     const lineCode = routeToLine.get(a.route_code);
-    if (lineCode) {
-      const min = Number(a.btime2);
-      const prev = lineMinMap.get(lineCode);
-      if (prev === undefined || min < prev) lineMinMap.set(lineCode, min);
-    }
+    const min = Number(a.btime2);
+    if (!lineCode || !Number.isFinite(min)) return;
+    const list = byLine.get(lineCode) ?? [];
+    list.push({ min, vehicle: a.veh_code, routeCode: a.route_code });
+    byLine.set(lineCode, list);
   });
+  byLine.forEach((list) => list.sort((a, b) => a.min - b.min));
 
   const seenLines = new Set<string>();
   const lines: LineGroup[] = [];
@@ -185,7 +196,8 @@ export function buildLineGroups(
     if (seenLines.has(r.LineCode)) return;
     seenLines.add(r.LineCode);
     const lineInfo = linesMap.get(r.LineCode);
-    const nextMin = lineMinMap.get(r.LineCode) ?? null;
+    const lineArrivals = byLine.get(r.LineCode) ?? [];
+    const nextMin = lineArrivals[0]?.min ?? null;
     const color = nextMin != null ? getArrivalColor(nextMin) : colors.textMuted;
     // Prefer route description (direction-specific) over line description (generic)
     const rawDescr = r.RouteDescrEng || r.RouteDescr || lineInfo?.LineDescrEng || lineInfo?.LineDescr || '';
@@ -196,8 +208,10 @@ export function buildLineGroups(
       lineId: lineInfo?.LineID ?? null,
       lineDescrEng: descr,
       nextMin,
+      arrivals: lineArrivals,
       color,
       routeCode: r.RouteCode,
+      routeType: r.RouteType,
     });
   });
 
@@ -209,6 +223,37 @@ export function buildLineGroups(
   });
 
   return { lines, routeToLine, unresolved };
+}
+
+/** The soonest bus still coming once `elapsedMin` has passed since the answer. */
+export function nextArrival(arrivals: readonly LineArrival[], elapsedMin: number): LineArrival | null {
+  const due = arrivals.find((a) => a.min - elapsedMin >= 0);
+  return due ? { ...due, min: due.min - elapsedMin } : null;
+}
+
+/**
+ * Route params for opening a line's map from a stop.
+ *
+ * The stop decides which direction to show: the map used to open on whichever
+ * the line lists first, so half the time it drew the road on the other side.
+ * With a bus on its way it also opens following that bus towards the stop.
+ */
+export function lineMapParams(
+  line: { lineCode: string; lineId: string | null; lineDescrEng: string; routeCode: string },
+  linesMap: Map<string, OasaLine>,
+  from?: { stopCode: string; bus: LineArrival | null },
+): Record<string, string> {
+  const info = linesMap.get(line.lineCode);
+  return {
+    lineCode: line.lineCode,
+    // Route params are strings; an unnamed line crosses as '' and `lineBadge`
+    // reads that back as "no name".
+    lineId: line.lineId ?? '',
+    lineDescr: info?.LineDescrEng ?? info?.LineDescr ?? line.lineDescrEng,
+    routeCode: from?.bus?.routeCode ?? line.routeCode,
+    ...(from ? { stopCode: from.stopCode } : null),
+    ...(from?.bus ? { vehicle: from.bus.vehicle } : null),
+  };
 }
 
 /**

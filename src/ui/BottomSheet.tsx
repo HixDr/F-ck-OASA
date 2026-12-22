@@ -30,6 +30,21 @@ const FLING_VELOCITY = 600;
 /** Downward fling from the lowest snap that dismisses instead of settling. */
 const DISMISS_VELOCITY = 900;
 
+/**
+ * Height of a sheet at `fraction` of the space between the status bar and the
+ * phone's own navigation buttons, plus the strip behind those buttons.
+ *
+ * Exported because the maps have to know how much of the screen a sheet claims.
+ * Each used to repeat the sum, and all of them left the strip out: with
+ * three-button navigation the last row of a collapsed sheet sat under them.
+ */
+export function sheetHeight(
+  fraction: number, windowHeight: number, insets: { top: number; bottom: number },
+): number {
+  const free = Math.max(1, windowHeight - insets.top - insets.bottom);
+  return Math.round(Math.max(0.05, Math.min(1, fraction)) * free) + insets.bottom;
+}
+
 export interface BottomSheetHandle {
   /** Move to a snap point by index. */
   snapTo: (index: number) => void;
@@ -62,16 +77,13 @@ export default function BottomSheet({
   const insets = useSafeAreaInsets();
   const reduced = useReduceMotion();
 
-  const available = Math.max(1, winH - insets.top);
-
   /* Snap points as absolute heights, ascending and clamped. Sorting here means
      a caller passing them out of order still gets sane nearest-snap maths. */
   const heights = useMemo(() => {
-    const hs = snapPoints
-      .map((f) => Math.round(Math.max(0.05, Math.min(1, f)) * available))
-      .sort((a, b) => a - b);
-    return hs.length > 0 ? hs : [Math.round(available * 0.4)];
-  }, [snapPoints, available]);
+    const at = { top: insets.top, bottom: insets.bottom };
+    const hs = (snapPoints.length > 0 ? snapPoints : [0.4]).map((f) => sheetHeight(f, winH, at));
+    return hs.sort((a, b) => a - b);
+  }, [snapPoints, winH, insets.top, insets.bottom]);
 
   const maxH = heights[heights.length - 1];
   const startIdx = Math.max(0, Math.min(initialSnap, heights.length - 1));

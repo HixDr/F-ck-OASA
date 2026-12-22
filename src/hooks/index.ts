@@ -2,21 +2,24 @@
  * React Query hooks for OASA data.
  */
 
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import {
   focusManager,
   onlineManager,
+  queryOptions,
   useIsFetching,
+  useQueries,
   useQuery,
   useQueryClient,
   type QueryClient,
+  type UseQueryResult,
 } from '@tanstack/react-query';
 import * as api from '../services/api';
-import { getCachedLines, setCachedLines, getCachedSchedule, getCachedScheduleAnyDay, setCachedSchedule, getCachedStops, setCachedStops, getCachedRoutes, setCachedRoutes, getCachedRoutesForStop, setCachedRoutesForStop, getCachedArrivals, setCachedArrivals, getAllCachedStops, isOfflineDataDownloaded } from '../services/storage';
+import { getCachedLines, getCachedLinesAnyAge, hasFreshCachedLines, setCachedLines, getCachedSchedule, isScheduleFromToday, getCachedScheduleAnyDay, setCachedSchedule, getCachedStops, setCachedStops, getCachedRoutes, setCachedRoutes, getCachedRoutesForStop, setCachedRoutesForStop, getCachedArrivals, setCachedArrivals, getAllCachedStops } from '../services/storage';
 import { isOnlineConfirmed } from '../services/network';
 import { haversineM } from '../utils/geo';
 import { athensServiceDay } from '../utils/scheduleUtils';
-import type { OasaArrival, OasaLine, OasaMLInfo, OasaDailySchedule, OasaNearbyStop, OasaRoute } from '../types';
+import type { OasaArrival, OasaLine, OasaDailySchedule, OasaNearbyStop, OasaRoute } from '../types';
 
 /** How often live arrival data is refreshed, everywhere in the app. */
 export const ARRIVALS_POLL_MS = 15_000;
@@ -30,15 +33,29 @@ export function useLines() {
     queryFn: async () => {
       const cached = await getCachedLines();
       if (cached) return cached;
-      const fresh = await api.getLines();
-      /* Guarded exactly as `useRoutesForStop` guards its own write. An empty
-         array is a legitimate `api()` result for any array endpoint, and for
-         this one it is worthless: every bus badge is a LineID looked up in
-         this catalogue by LineCode, and a miss falls back to the LineCode. */
-      if (fresh.length > 0) await setCachedLines(fresh);
-      return fresh;
+      try {
+        const fresh = await api.getLines();
+        /* Guarded exactly as `useRoutesForStop` guards its own write. An empty
+           array is a legitimate `api()` result for any array endpoint, and for
+           this one it is a failure: every bus badge is a LineID looked up in
+           this catalogue by LineCode, and there is no network without lines. */
+        if (fresh.length > 0) {
+          await setCachedLines(fresh);
+          return fresh;
+        }
+        throw new api.ApiEmptyError('webGetLines');
+      } catch (err) {
+        /* Expired is not wrong: line names change about never. Without this,
+           opening the app underground a day after the last fetch turned every
+           badge into "?" with the names sitting on disk. */
+        const old = await getCachedLinesAnyAge();
+        if (old) return old;
+        throw err;
+      }
     },
-    staleTime: 24 * 60 * 60 * 1000,
+    /* An expired copy served above counts as stale at once, so the next
+       reconnect or focus replaces it. */
+    staleTime: () => (hasFreshCachedLines() ? 24 * 60 * 60 * 1000 : 0),
     /* offlineFirst, not the global 'online': this serves from the file cache
        inside queryFn, and 'online' pauses the query so that cache is never
        reached. Going offline used to strand the line map on "Loading
@@ -147,6 +164,12 @@ export function usePrefetchLine(): (lineCode: string) => void {
       queryFn: routesQueryFn(lineCode, queryClient),
       staleTime: ROUTES_STALE_MS,
       gcTime: STATIC_GC_MS,
+      /* The same two as `useRoutes`, and they have to match: the map joins this
+         fetch when it mounts. On the default 'online' it parked while offline,
+         the map waited on it, and a line with its routes on disk hung on
+         "Loading directions…". */
+      networkMode: 'offlineFirst',
+      retry: retryUnlessOffline,
     }).catch(() => { /* The map will fetch it itself. */ });
   };
 }
@@ -361,6 +384,38 @@ async function servedFromCache(stopCode: string): Promise<OasaArrival[] | null> 
   return due;
 }
 
+/** One stop's arrivals, shared by every hook that reads them. */
+function arrivalsQuery(stopCode: string) {
+  return queryOptions({
+    queryKey: ['arrivals', stopCode],
+    queryFn: async ({ signal }) => {
+      try {
+        const fresh = await api.getStopArrivals(stopCode, { signal });
+        // Absence is what marks this as live — see `_observedAt`.
+        _observedAt.delete(stopCode);
+        setCachedArrivals(stopCode, fresh);
+        return fresh;
+      } catch (err) {
+        // A cancelled request is not a failed one: the caller superseded it,
+        // and answering it with disk contents would install a result React
+        // Query was told to throw away.
+        if (signal.aborted) throw err;
+        const cached = await servedFromCache(stopCode);
+        if (!cached) throw err;
+        return cached;
+      }
+    },
+    staleTime: 5_000,
+    /* offlineFirst, not the global 'online': the disk fallback lives inside
+       queryFn, and 'online' pauses the query before it runs, so going offline
+       emptied every saved-stop card of the numbers that were on screen a
+       moment earlier. The shared clock still parks while offline — this only
+       decides what happens when something does ask. */
+    networkMode: 'offlineFirst',
+    retry: retryUnlessOffline,
+  });
+}
+
 /**
  * Real-time arrivals at a stop.
  *
@@ -381,33 +436,8 @@ export function useArrivals(stopCode: string | undefined, enabled = true) {
   const on = !!stopCode && enabled;
   useArrivalsClock(on);
   return useQuery({
-    queryKey: ['arrivals', stopCode],
-    queryFn: async ({ signal }) => {
-      try {
-        const fresh = await api.getStopArrivals(stopCode!, { signal });
-        // Absence is what marks this as live — see `_observedAt`.
-        _observedAt.delete(stopCode!);
-        setCachedArrivals(stopCode!, fresh);
-        return fresh;
-      } catch (err) {
-        // A cancelled request is not a failed one: the caller superseded it,
-        // and answering it with disk contents would install a result React
-        // Query was told to throw away.
-        if (signal.aborted) throw err;
-        const cached = await servedFromCache(stopCode!);
-        if (!cached) throw err;
-        return cached;
-      }
-    },
+    ...arrivalsQuery(stopCode ?? ''),
     enabled: on,
-    staleTime: 5_000,
-    /* offlineFirst, not the global 'online': the disk fallback lives inside
-       queryFn, and 'online' pauses the query before it runs, so going offline
-       emptied every saved-stop card of the numbers that were on screen a
-       moment earlier. The shared clock still parks while offline — this only
-       decides what happens when something does ask. */
-    networkMode: 'offlineFirst',
-    retry: retryUnlessOffline,
     // Keep showing the last known arrivals while a refetch is in flight
     // instead of flashing a spinner every 15 seconds — but ONLY for the same
     // stop. A bare `(prev) => prev` also survives a queryKey change, which
@@ -416,6 +446,39 @@ export function useArrivals(stopCode: string | undefined, enabled = true) {
     // the one failure this app cannot afford.
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey?.[1] === stopCode ? prev : undefined,
+  });
+}
+
+/**
+ * Live arrivals at several stops at once, by stop code.
+ *
+ * The same cache entries and the same clock as `useArrivals`. A stop is missing
+ * from the map until its answer lands, and also while that answer is only a copy
+ * from disk: the caller here places a moving bus, and an old answer places it
+ * where it is not.
+ */
+export function useLiveArrivals(
+  stopCodes: string[],
+  enabled: boolean,
+): ReadonlyMap<string, OasaArrival[]> {
+  const on = enabled && stopCodes.length > 0;
+  useArrivalsClock(on);
+  const key = stopCodes.join('|');
+  /* Stable, or React Query combines again on every render and hands back a new
+     map each time, and everything memoized on it recomputes with it. */
+  const combine = useCallback((results: Array<UseQueryResult<OasaArrival[]>>) => {
+    const codes = key.split('|');
+    const out = new Map<string, OasaArrival[]>();
+    results.forEach((res, i) => {
+      if (!res.data || res.isError) return;
+      if (arrivalsOrigin(codes[i], res.dataUpdatedAt).fromCache) return;
+      out.set(codes[i], res.data);
+    });
+    return out;
+  }, [key]);
+  return useQueries({
+    queries: stopCodes.map((code) => ({ ...arrivalsQuery(code), enabled: on })),
+    combine,
   });
 }
 
@@ -526,6 +589,11 @@ export function useClosestStops(lat: number | undefined, lng: number | undefined
     },
     enabled: lat != null && lng != null,
     staleTime: 30_000,
+    /* offlineFirst for the same reason as everywhere above: the local answer
+       lives inside queryFn. On the default this paused, so with the whole
+       offline bundle on disk the nearby map opened empty and said nothing. */
+    networkMode: 'offlineFirst',
+    retry: retryUnlessOffline,
   });
 }
 
@@ -557,19 +625,47 @@ export function useRoutesForStop(stopCode: string | undefined) {
   });
 }
 
-/** MasterLine info for all lines — cached 24h. */
-export function useMLInfo() {
-  return useQuery<OasaMLInfo[]>({
-    queryKey: ['mlInfo'],
-    queryFn: () => api.getMLInfo(),
-    staleTime: 24 * 60 * 60 * 1000,
+/**
+ * One line's timetable, shared by the single and the many-lines hook.
+ *
+ * Today's copy off disk answers at once. Another day's is only for when the
+ * network has failed, and it is never fresh: weekday, Saturday and Sunday are
+ * different timetables, so the first reconnect has to replace it.
+ */
+function scheduleQuery(lineCode: string, serviceDay: string) {
+  return queryOptions({
+    // The service day is in the key: this stays in memory for 24h, which
+    // otherwise carried one day's timetable into the next.
+    queryKey: ['schedule', lineCode, serviceDay],
+    queryFn: async ({ signal }): Promise<OasaDailySchedule> => {
+      const cached = await getCachedSchedule(lineCode);
+      if (api.isUsableSchedule(cached)) return cached!;
+      try {
+        const fresh = await api.getDailySchedule(lineCode, { signal });
+        // Only persist a schedule that actually carries departures. Writing a
+        // blank one poisons the cache: it is truthy, so it wins over the real
+        // data forever and the line silently shows no timetable again.
+        if (api.isUsableSchedule(fresh)) await setCachedSchedule(lineCode, fresh);
+        return fresh;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        const old = await getCachedScheduleAnyDay(lineCode);
+        if (api.isUsableSchedule(old)) return old!;
+        throw err;
+      }
+    },
+    staleTime: () => (isScheduleFromToday(lineCode) ? 24 * 60 * 60 * 1000 : 60_000),
+    // A timetable is valid for the day; the global 5-minute gcTime would
+    // throw it away between screens and re-fetch it for nothing.
+    gcTime: 24 * 60 * 60 * 1000,
+    /* offlineFirst, not the global 'online': this serves from the file cache
+       inside queryFn, and 'online' pauses the query so that cache is never
+       reached. */
+    networkMode: 'offlineFirst',
+    retry: retryUnlessOffline,
   });
 }
 
-/** Today's schedule for a line — uses getDailySchedule (auto weekday/Saturday/Sunday).
- *  Cached to AsyncStorage for offline use.
- *  When offline data has been downloaded, always returns cached schedule
- *  (skipping TTL) and only refreshes from network if possible. */
 /**
  * A line's timetable.
  *
@@ -578,48 +674,35 @@ export function useMLInfo() {
  * departure time until a stop is tapped.
  */
 export function useSchedule(lineCode: string | undefined, enabled = true) {
-  return useQuery<OasaDailySchedule>({
-    // The service day is in the key: this stays in memory for 24h, which
-    // otherwise carried one day's timetable into the next.
-    queryKey: ['schedule', lineCode, athensServiceDay()],
-    queryFn: async () => {
-      // When offline data has been pre-downloaded, prefer cache unconditionally
-      if (isOfflineDataDownloaded()) {
-        const cached = await getCachedSchedule(lineCode!);
-        if (api.isUsableSchedule(cached)) {
-          // Fire-and-forget refresh for next time (non-blocking)
-          api.getDailySchedule(lineCode!).then((fresh) => {
-            if (api.isUsableSchedule(fresh)) setCachedSchedule(lineCode!, fresh);
-          }).catch(() => {});
-          return cached!;
-        }
-      }
-      try {
-        const fresh = await api.getDailySchedule(lineCode!);
-        // Only persist a schedule that actually carries departures. Writing a
-        // blank one poisons the cache: it is truthy, so it wins over the real
-        // data forever and the line silently shows no timetable again.
-        if (api.isUsableSchedule(fresh)) setCachedSchedule(lineCode!, fresh);
-        return fresh;
-      } catch (err) {
-        // Offline fallback — possibly another day's timetable, still better
-        // than none.
-        const cached = await getCachedScheduleAnyDay(lineCode!);
-        if (api.isUsableSchedule(cached)) return cached!;
-        throw err;
-      }
-    },
+  return useQuery({
+    ...scheduleQuery(lineCode ?? '', athensServiceDay()),
     enabled: !!lineCode && enabled,
-    staleTime: 24 * 60 * 60 * 1000,
-    /* offlineFirst, not the global 'online': this serves from the file cache
-       inside queryFn, and 'online' pauses the query so that cache is never
-       reached. Going offline used to strand the line map on "Loading
-       directions…" with a full offline bundle sitting on disk. */
-    networkMode: 'offlineFirst',
-    retry: retryUnlessOffline,
-    // A timetable is valid for the day; the global 5-minute gcTime would
-    // throw it away between screens and re-fetch it for nothing.
-    gcTime: 24 * 60 * 60 * 1000,
   });
 }
 
+/**
+ * Timetables of several lines, by line code. A line is missing until it lands.
+ *
+ * Queries rather than an effect that fetches once: a stop card opened without
+ * signal got its arrivals back on reconnect and its timetables never, until 03:00
+ * or a restart.
+ */
+export function useSchedules(
+  lineCodes: string[],
+  serviceDay: string,
+): ReadonlyMap<string, OasaDailySchedule> {
+  const key = lineCodes.join('|');
+  // Stable for the reason given in `useLiveArrivals`.
+  const combine = useCallback((results: Array<UseQueryResult<OasaDailySchedule>>) => {
+    const codes = key.split('|');
+    const out = new Map<string, OasaDailySchedule>();
+    results.forEach((res, i) => {
+      if (api.isUsableSchedule(res.data)) out.set(codes[i], res.data!);
+    });
+    return out;
+  }, [key]);
+  return useQueries({
+    queries: lineCodes.map((code) => scheduleQuery(code, serviceDay)),
+    combine,
+  });
+}

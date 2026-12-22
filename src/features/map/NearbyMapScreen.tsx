@@ -20,7 +20,7 @@ import {
 } from '../../services/storage';
 import { METRO_POLYLINES } from '../../data/metroPolylines';
 import { mapStyles as ms } from '../../theme/mapStyles';
-import { buildLineGroups, coarseGrid, describeApiError } from './mapUtils';
+import { buildLineGroups, coarseGrid, describeApiError, lineMapParams } from './mapUtils';
 import { haversineM } from '../../utils/geo';
 import { useSettings } from '../settings/SettingsProvider';
 import StampModal from '../../components/StampModal';
@@ -196,12 +196,16 @@ export default function NearbyMapScreen() {
   );
 
   const openLine = useCallback((line: StopSheetLine) => {
-    const info = linesMap.get(line.lineCode);
-    router.push({ pathname: '/map/[lineCode]', params: {
-      lineCode: line.lineCode, lineId: line.lineId ?? '',
-      lineDescr: info?.LineDescrEng ?? info?.LineDescr ?? line.lineDescrEng,
-    }});
-  }, [linesMap, router]);
+    const group = lines?.find((l) => l.lineCode === line.lineCode);
+    if (!group || !selectedStopCode) return;
+    router.push({
+      pathname: '/map/[lineCode]',
+      params: lineMapParams(group, linesMap, {
+        stopCode: selectedStopCode,
+        bus: group.arrivals[0] ?? null,
+      }),
+    });
+  }, [lines, selectedStopCode, linesMap, router]);
 
   const walkTarget = useMemo(
     () => (selectedStop ? { lat: selectedStop.lat, lng: selectedStop.lng, key: selectedStop.code } : null),

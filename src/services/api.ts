@@ -15,8 +15,6 @@ import type {
   OasaArrival,
   OasaBusLocation,
   OasaNearbyStop,
-  OasaMLInfo,
-  OasaSchedLines,
   OasaDailySchedule,
   OasaBulkStop,
 } from '../types';
@@ -29,7 +27,13 @@ import { codesAsText } from './oasaCodes';
  * `http://telematics.oasa.gr` does not complete a connection at all — it hangs
  * until the timeout — while HTTPS serves every endpoint normally. A fallback to
  * it could therefore never succeed, and the one that used to live here did real
- * damage: see `getApiBase` below.
+ * damage. The base was a `let` that a failed request could rewrite: one transport
+ * error moved it to the plaintext host and nothing moved it back, so a tunnel or
+ * a cell handover pointed every later request at a host that does not answer,
+ * until a force-quit.
+ *
+ * Where the next request goes must not be something a previous request can
+ * write. `tests/api-transport.test.mjs` holds that line.
  */
 const API_BASE = 'https://telematics.oasa.gr/api/';
 
@@ -46,30 +50,18 @@ export interface RequestOpts {
   timeoutMs?: number;
 }
 
-/**
- * Return the API base URL.
- *
- * A constant, and it must stay one. This used to be a module-level `let` that a
- * failed request could rewrite: one transport error moved it from HTTPS to the
- * plaintext host and nothing could move it back, so a single bad moment — a
- * tunnel, a lift, a cell handover — pointed every later request at a host that
- * does not answer, for the rest of the process's life. It presented as every
- * saved stop losing its bus times at once while names and lines kept rendering
- * from the offline cache, and it cleared only on a force-quit.
- *
- * Where the next request goes must not be something a previous request can
- * write. `tests/api-transport.test.mjs` holds that line.
- */
-export function getApiBase(): string {
-  return API_BASE;
-}
-
 /* ── Errors ──────────────────────────────────────────────────── */
 
 export class ApiError extends Error {
-  constructor(message: string, readonly action: string, readonly status?: number) {
+  // Written out, not as constructor parameters: the tests load this file with
+  // node's type stripping, which only takes syntax it can erase.
+  readonly action: string;
+  readonly status?: number;
+  constructor(message: string, action: string, status?: number) {
     super(message);
     this.name = 'ApiError';
+    this.action = action;
+    this.status = status;
   }
 }
 /** Request exceeded its timeout or was aborted by the caller. */
@@ -81,9 +73,11 @@ export class ApiTimeoutError extends ApiError {
 }
 /** Body was not valid JSON — a captive portal or an upstream error page. */
 export class ApiParseError extends ApiError {
-  constructor(action: string, readonly body: string) {
+  readonly body: string;
+  constructor(action: string, body: string) {
     super(`OASA API ${action} returned non-JSON`, action);
     this.name = 'ApiParseError';
+    this.body = body;
   }
 }
 /** Body parsed but is not the shape this endpoint promises. */
@@ -228,25 +222,6 @@ export async function getRouteDetails(
     .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng));
 }
 
-/** Ordered stops for a route, sorted by RouteStopOrder rather than trusting
- *  the array order the API happens to return. Every downstream assumption
- *  (board index < alight index, cumulative travel times) depends on this. */
-export async function getRouteStopsOrdered(
-  routeCode: string,
-  opts: RequestOpts = {},
-): Promise<OasaStop[]> {
-  const data = await api<{ stops: OasaStop[] }>(
-    'webGetRoutesDetailsAndStops',
-    { p1: routeCode },
-    'object',
-    opts,
-  );
-  if (!data?.stops?.length) return [];
-  return data.stops
-    .slice()
-    .sort((a, b) => Number(a.RouteStopOrder) - Number(b.RouteStopOrder));
-}
-
 /** Routes serving a specific stop. */
 export const getRoutesForStop = (stopCode: string, opts: RequestOpts = {}) =>
   api<OasaRoute[]>('webRoutesForStop', { p1: stopCode }, 'array', opts);
@@ -325,14 +300,6 @@ export const getAllStopsBulk = (opts: RequestOpts = {}) =>
   api<OasaBulkStop[]>('getAllStops', {}, 'array', { ...opts, timeoutMs: 45_000 });
 
 /* ── Schedule Endpoints ──────────────────────────────────────── */
-
-/** All lines with MasterLine info (ml_code, sdc_code mapping). */
-export const getMLInfo = (opts: RequestOpts = {}) =>
-  api<OasaMLInfo[]>('webGetLinesWithMLInfo', {}, 'array', opts);
-
-/** Schedule departure times for a line (needs mlCode + sdcCode). */
-export const getSchedLines = (mlCode: string, sdcCode: string, lineCode: string) =>
-  api<OasaSchedLines>('getSchedLines', { p1: mlCode, p2: sdcCode, p3: lineCode }, 'object');
 
 /** Today's schedule for a line — auto-selects weekday/Saturday/Sunday.
  *  Throws (rather than yielding []) on an empty or malformed body, so callers

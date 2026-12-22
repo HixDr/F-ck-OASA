@@ -1,7 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLines } from './index';
-import { clearCachedLines } from '../services/storage';
+import { expireCachedLines } from '../services/storage';
 import type { OasaLine } from '../types';
 
 /**
@@ -48,8 +48,8 @@ export function useLinesMap() {
  * A cached catalogue inside its TTL is not necessarily a correct one. When the
  * copy on disk predates a reorganisation at OASA it is simply wrong about the
  * network, and no amount of waiting fixes it — the entry is valid until it
- * expires, days later. Throwing it away and asking again is the only route
- * back, and it is cheap: ~150 KB, once.
+ * expires, days later. Asking again is the only route back, and it is cheap:
+ * ~150 KB, once.
  *
  * Strictly one-shot, and that is not a nicety. OASA publishes route lists and
  * the line catalogue separately and they do not always agree: on 2026-09-04
@@ -68,7 +68,7 @@ export function useCatalogueHeal(unresolved: readonly string[] | null | undefine
     if (count === 0 || _healed) return;
     _healed = true;
     void (async () => {
-      await clearCachedLines();
+      await expireCachedLines();
       await client.invalidateQueries({ queryKey: ['lines'] });
     })();
   }, [count, client]);

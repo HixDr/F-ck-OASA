@@ -195,7 +195,3 @@ export function withAlpha(hex: string, alpha: number): string {
   if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return hex;
   return `rgba(${r},${g},${b},${alpha})`;
 }
-
-/** MapTiler dark style URL (free tier, no key needed for dev) */
-export const MAP_STYLE =
-  'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json';

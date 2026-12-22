@@ -1,28 +1,13 @@
 /**
  * Google Maps dark style JSON — matches the app's dark theme.
  * Transit POIs hidden (we draw our own markers).
+ *
+ * The only map style the app has, on purpose. For a while the map also carried a
+ * Map ID, whose style lives in the Google Cloud console: setting one switches this
+ * JSON off, the phone then has to download the style, and it keeps what it got. A
+ * phone was seen to keep Google's own blue night colours that way, through
+ * restarts, until the app's data was cleared. This one is in the app.
  */
-
-import Constants from 'expo-constants';
-
-/**
- * Cloud-styling Map ID, or undefined when none is configured.
- *
- * Pass this to `<MapView googleMapId={...}>` alongside `customMapStyle`. The
- * two are not redundant — they cover different renderers:
- *
- *  - New renderer (maps_core, current Play Services): ignores `customMapStyle`
- *    entirely and honours only the cloud style attached to this Map ID.
- *  - Legacy renderer (older devices): ignores `googleMapId` and honours
- *    `customMapStyle` below.
- *
- * Must be `undefined` rather than `''` when unset — an empty string is still a
- * Map ID as far as the SDK is concerned, and setting one disables JSON styling
- * without supplying a cloud style, which would strand old devices on the
- * default light basemap.
- */
-export const GOOGLE_MAP_ID: string | undefined =
-  (Constants.expoConfig?.extra?.googleMapsMapId as string | undefined) || undefined;
 
 export const GOOGLE_DARK_STYLE = [
   { elementType: 'geometry', stylers: [{ color: '#212121' }] },

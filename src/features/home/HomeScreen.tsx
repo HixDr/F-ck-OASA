@@ -774,8 +774,10 @@ const StopCard = React.memo(function StopCard({
             boxHeight={card.height}
             onCountChange={onCount}
             onRemove={onRemove}
-            onMoveUp={onMoveUp}
-            onMoveDown={onMoveDown}
+            /* Order only places the cards that still flow. Once one is dragged they
+               all have a place of their own, and the chevrons moved nothing. */
+            onMoveUp={card.flowing ? onMoveUp : undefined}
+            onMoveDown={card.flowing ? onMoveDown : undefined}
             canMoveUp={index > 0}
             canMoveDown={index < count - 1}
           />
@@ -2133,9 +2135,10 @@ export default function HomeScreen() {
       loadFavorites();
       return () => {
         setFocused(false);
-        /* Arrange mode does not survive leaving the screen. Coming back from a
-           map to find the cards still outlined and every tap moving something
-           is a mode the user did not choose to still be in. */
+        /* Neither mode survives leaving the screen. Coming back from a map to
+           find every tap moving or removing something is a mode the user did not
+           choose to still be in. */
+        setEditing(false);
         setArranging(false);
       };
     }, [loadFavorites]),

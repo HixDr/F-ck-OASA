@@ -36,6 +36,7 @@ import { extractTrips } from './tripExtraction';
 import { loadRideTimes } from './rideTimes';
 import {
   applyTripClock,
+  bestPerRoute,
   buildPlanContext,
   hydrateLive,
   rankTrips,
@@ -48,10 +49,7 @@ import {
 export type {
   TripOption, TripLeg, StopCandidate, RideSource, WaitSource, TripConfidence,
 } from './types';
-export { minToHHMM } from './scoring';
-export { findCandidateStops } from './stopTable';
 export { flushRideTimes } from './rideTimes';
-export { clearRaptorIndexCache } from './raptorIndex';
 
 /* ── Public result shape ─────────────────────────────────────── */
 
@@ -193,7 +191,7 @@ export async function planTrips(
 
   for (const trip of plausible) applyTripClock(trip, ctx);
 
-  const running = plausible.filter((t) => !t.noService);
+  const running = bestPerRoute(plausible.filter((t) => !t.noService));
   if (running.length === 0) return { kind: 'none', reason: 'no_service_now' };
 
   const shortlist = rankTrips(trimByArrival(running), ctx);
